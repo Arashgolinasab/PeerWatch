@@ -12,7 +12,23 @@
 
 Start with read-only monitoring. Review which peers are present, exclude trunks or unqualified endpoints when appropriate, and check alerts for an intentional lab outage and recovery. Peers initially seen offline are recorded but do not open a new incident until observed online and subsequently down. This is an intentional adoption policy; investigate pre-existing outages manually. Incomplete PJSIP CLI output is skipped. Coverage of unusual Asterisk output and firewall variants needs staging validation.
 
-To simulate remediation, set `remediate=true`, `remediate_dry_run=true`, `remediate_reboot=false`, then restart **PeerWatch only**. An inventory row may require explicit `auto_remediate` opt-in for individual actions. Never enable live changes without a reviewed security policy, maintenance window and per-device validation. `/etc/peerwatch/PAUSE` pauses remediation (monitoring continues). Shared MAC devices require special care because a reboot can affect multiple extensions. The code retains experimental live remediation paths; they are not validated for this release.
+## Automatic recovery
+
+Run one monitor per database. Stop the service and run `sudo python3 /opt/peerwatch/setup.py recovery` for each extension. The wizard writes root-only configuration. The legacy inventory flag does not authorize recovery. The authoritative setting is `recovery_targets`. Example using documentation-only addresses:
+
+```json
+{"recovery_targets":{"1001":{"ip":"192.0.2.10","mac":"02:00:00:00:00:01"}}}
+```
+
+1. After the first healthy registration, wait for five minutes of observed downtime. The last known address must match the approved fixed site address and a healthy observation within one hour. Explicit authentication failures, unrecognized states and trunks do not qualify. An absent PJSIP binding may indicate several causes, including authentication problems that the CLI cannot distinguish.
+2. Clear only matching Fail2Ban jails named `asterisk` or `asterisk-iptables`, or the FreePBX `xt_recent` ATTACKER block with its REPEAT counter. Other detected blocks require manual review. Never add permanent trust. The minimum repeat interval per address is five minutes. After a successful unblock, allow three minutes for registration.
+3. If no block was detected or recovery is still pending, verify a single enrolled MAC, a live online GDMS response, one matching SIP account, continuing Asterisk downtime, and no visible active channel for the extension. Missing CLI access, busy phones, unknown status, and shared devices escalate. Calls outside this PBX and calls starting after the check cannot be ruled out.
+4. Reserve the request before submitting a reboot. An ambiguous response consumes the cooldown to avoid duplicate tasks. Defaults allow one request per MAC per six hours and two globally per ten minutes. Wait five minutes for Asterisk to confirm recovery. If unresolved, escalate on the next poll. Times are approximate and depend on polling and API latency.
+5. Inspect the journal and incident attempts. Successful automatic recoveries close silently. Failed actions are recorded even without SMTP. Configure SMTP for escalation and subsequent recovery messages. Provider outages, physical disconnects and credential corrections require operator intervention.
+
+For simulation set `remediate_dry_run` to true and restart the service. For monitoring only set `remediate` to false. To remove one binding, stop PeerWatch, run the recovery wizard, enter the extension and type `REMOVE` at the address prompt. Restart after changing configuration.
+
+**Emergency stop** — `sudo touch /etc/peerwatch/PAUSE` blocks new actions while monitoring continues. Pending action stages escalate. Already submitted requests cannot be recalled. Remove the file to resume future actions.
 
 ## Diagnostics
 

@@ -56,5 +56,26 @@ class TestGDMS(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 api.authenticate()
 
+    def test_reboot_request_and_acknowledgement(self):
+        api = GDMS(CFG)
+        mac = '02:00:00:00:00:01'
+        with patch.object(api, '_open', side_effect=[
+                dict(access_token='test-token', expires_in=3600), {'retCode': 0}, {}, {'retCode': 42}
+        ]) as request:
+            api.reboot([mac])
+            req = request.call_args.args[0]
+            self.assertEqual(req.method, 'POST')
+            self.assertEqual(urlsplit(req.full_url).path, '/oapi/v1.0.0/task/add')
+            self.assertEqual(json.loads(req.data), dict(taskName='REBOOT', taskType=1,
+                                                        macList=[mac], execType=1))
+            self.assertEqual(set(parse_qs(urlsplit(req.full_url).query)),
+                             {'access_token', 'timestamp', 'signature'})
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    api.reboot([mac])
+            with self.assertRaises(ValueError):
+                api.reboot([mac, mac])
+
+
 if __name__ == '__main__':
     unittest.main()

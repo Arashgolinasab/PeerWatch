@@ -142,7 +142,7 @@ def fail2ban_hits(ip):
     if rc == 0 and ip in out:
         for chunk in re.finditer(r"'([^']+)':\s*\[([^\]]*)\]", out):
             jail, ips = chunk.group(1), chunk.group(2)
-            if ip in ips:
+            if ip in re.findall(r"[0-9.]+", ips):
                 hits.append(("fail2ban", jail))
         if hits:
             return hits
@@ -532,9 +532,11 @@ def unblock(ip, hits=None, dry_run=False):
     if not hits:
         return True, ["%s was not blocked" % ip]
 
+    ok = True
     for kind, detail in hits:
         steps = _removal_steps(kind, detail, ip)
         if not steps:
+            ok = False
             log.append("no automatic removal for %s:%s" % (kind, detail))
             continue
 
@@ -542,13 +544,13 @@ def unblock(ip, hits=None, dry_run=False):
             if dry_run:
                 log.append("WOULD RUN: %s" % human)
                 continue
-            _ok, line = runner()
+            step_ok, line = runner()
+            ok = ok and step_ok
             log.append(line)
 
     if dry_run:
         return True, log
 
-    ok = True
     remaining = check(ip)
     if remaining:
         log.append("STILL BLOCKED: %s" % describe(remaining))

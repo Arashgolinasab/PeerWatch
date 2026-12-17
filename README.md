@@ -1,6 +1,6 @@
 # PeerWatch
 
-**Release candidate · Read-only monitoring by default · Python 3.9+**
+**Release candidate · Automatic recovery for enrolled extensions · Python 3.9+**
 
 A phone goes offline. Did it recover within five minutes? Was it ever online? Is its last known IP on a local blocklist?
 
@@ -16,7 +16,7 @@ For Asterisk and FreePBX, PeerWatch combines local registration and reachability
 - Inspect Fail2Ban, ipset, iptables and FreePBX Responsive Firewall where available.
 - Map GDMS SIP user IDs to device MAC addresses, including multi-account devices.
 - Send SMTP alerts, with independent interactive Resend setup.
-- Run under systemd with read-only monitoring by default; optional remediation simulation.
+- Clear approved SIP bans, request a Grandstream reboot if needed, then verify recovery through Asterisk. Escalate unresolved incidents via SMTP when configured.
 
 ## Architecture
 
@@ -28,7 +28,11 @@ flowchart LR
     I --> D[(SQLite)]
     P <--> D
     P --> M[SMTP alerts]
-    P --> R[Optional remediation dry run]
+    P --> R{Enrolled extension?}
+    R -->|Yes| U[Check and clear eligible SIP blocks]
+    U --> V[Recheck reachability]
+    V -->|Still down and safe| T[Single GDMS reboot request]
+    T --> A
 ```
 
 ## Requirements
@@ -63,9 +67,19 @@ sudo python3 /opt/peerwatch/setup.py smtp
 
 Enter a verified Resend sender, recipient and API key. SMTP acceptance does not guarantee inbox delivery; confirm receipt. Other SMTP providers can be configured manually using `config.example.json` as a reference.
 
-### Start and verify
+### Enable automatic recovery
 
-Review `/etc/peerwatch/config.json`. Keep `remediate_dry_run` true and `remediate_reboot` false. Then:
+**One-time setup per extension.** Stop PeerWatch before running any wizard. For remote reboot, configure GDMS and run the inventory sync above. Set up SMTP for incident escalation.
+
+```bash
+sudo python3 /opt/peerwatch/setup.py recovery
+```
+
+Enter a numeric extension, its trusted fixed IPv4 as seen by Asterisk and the device MAC. Leave the MAC blank for unblock only. Confirm with `ENABLE`. Repeat for each approved extension. Enrollment switches all configured targets to live mode. Existing installations retain their settings until configured. An empty target list monitors and alerts only.
+
+A ban applies to a whole address, including devices sharing NAT. Enroll only site addresses you control. Test on a lab extension first. See [recovery rules and rollback](docs/OPERATIONS.md#automatic-recovery).
+
+### Start and verify
 
 ```bash
 sudo systemctl enable --now peerwatch
@@ -86,9 +100,10 @@ Stop monitoring with `sudo systemctl disable --now peerwatch`.
 | `ignore_peers` | empty | Regex patterns for exclusions |
 | `send_email` | false | Enable SMTP notifications |
 | `gdms_refresh_minutes` | 0 | Disabled until setup; 60 after successful GDMS setup |
-| `remediate` | false | Enable remediation state machine |
-| `remediate_dry_run` | true | Simulate remediation |
-| `remediate_reboot` | false | Remote reboot; unverified, keep disabled |
+| `remediate` | true | Run recovery for enrolled extensions |
+| `remediate_dry_run` | false | Set true to simulate actions |
+| `remediate_reboot` | true | Allow reboot for enrolled MACs after live checks |
+| `recovery_targets` | empty | Approved extension, IPv4 and optional MAC bindings |
 
 See [operations](docs/OPERATIONS.md), [GDMS integration](docs/GDMS.md), and [security](SECURITY.md).
 

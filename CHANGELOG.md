@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Automatic recovery
+
+- Enroll trusted site addresses and optional Grandstream MACs with the recovery wizard.
+- Check active calls, live device identity, cooldowns and firewall scope before acting.
+- Reserve attempts durably and escalate ambiguous results. Existing installs must enroll targets.
+
+
 ## 1.0.0-rc.1 — Public preview
 
 - Replace deployment-specific details with generic examples.

@@ -11,7 +11,9 @@ import sys
 import tempfile
 from email.message import EmailMessage
 from pathlib import Path
-from gdms_sync import GDMS, rows_from_api
+from gdms_sync import GDMS, rows_from_api, norm_mac
+from ipaddress import IPv4Address
+import re
 
 CONFIG = Path('/etc/peerwatch/config.json')
 GDMS_CONFIG = Path('/etc/peerwatch/gdms.json')
@@ -88,9 +90,38 @@ def smtp_setup(cfg):
     save(CONFIG, cfg)
     print('SMTP accepted test; configuration saved. Check recipient inbox.')
 
+def recovery_setup(cfg):
+    """Enroll an extension once. Never learn permission from an inbound packet."""
+    targets = dict(cfg.get('recovery_targets', {}))
+    print('Enrolled extensions:', ', '.join(sorted(targets)) or 'none')
+    peer = input('Numeric SIP extension: ').strip()
+    if not re.fullmatch(r'[0-9]{1,20}', peer):
+        raise SystemExit('Invalid extension.')
+    raw = input('Fixed trusted site IPv4, or REMOVE: ').strip()
+    if raw == 'REMOVE':
+        targets.pop(peer, None)
+    else:
+        ip = IPv4Address(raw)
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_reserved:
+            raise SystemExit('Invalid site address.')
+        raw_mac = input('GDMS MAC for reboot (blank for unblock only): ').strip().upper()
+        mac = norm_mac(raw_mac)
+        if raw_mac and (not mac or raw_mac not in (mac, mac.replace(':', ''))):
+            raise SystemExit('Invalid MAC.')
+        print('Live recovery for', peer, ip, mac or 'unblock only')
+        print('May clear SIP blocks for the entire IP. Existing targets will also be live.')
+        if input('Type ENABLE to save: ') != 'ENABLE':
+            raise SystemExit('Cancelled.')
+        targets[peer] = dict(ip=str(ip), mac=mac)
+        cfg.update(remediate=True, remediate_dry_run=False, remediate_reboot=True)
+    cfg['recovery_targets'] = targets
+    save(CONFIG, cfg)
+    print('Recovery policy saved.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('integration', choices=['gdms', 'smtp'])
+    parser.add_argument('integration', choices=['gdms', 'smtp', 'recovery'])
     args = parser.parse_args()
     if os.geteuid() != 0 or not sys.stdin.isatty():
         raise SystemExit('Run with sudo in an interactive terminal.')
@@ -99,7 +130,7 @@ def main():
     os.umask(0o077)
     try:
         cfg = json.loads(CONFIG.read_text())
-        (gdms_setup if args.integration == 'gdms' else smtp_setup)(cfg)
+        dict(gdms=gdms_setup, smtp=smtp_setup, recovery=recovery_setup)[args.integration](cfg)
     except Exception as exc:
         raise SystemExit('Setup failed: %s (status: %s)' % (type(exc).__name__, getattr(exc, 'code', getattr(exc, 'smtp_code', 'n/a')))) from None
     print('Service has not been started.')

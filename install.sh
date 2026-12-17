@@ -31,4 +31,6 @@ systemctl daemon-reload
 echo "== Done. Next:"
 echo "  sudo python3 /opt/peerwatch/setup.py gdms  # optional GDMS setup"
 echo "  sudo python3 /opt/peerwatch/setup.py smtp  # optional Resend setup"
+echo "  sudo python3 /opt/peerwatch/setup.py recovery  # enroll each approved extension for live actions"
+echo "  sudo systemctl enable --now peerwatch"
 echo "  journalctl -u peerwatch -f      # or: tail -f /var/log/peerwatch.log"

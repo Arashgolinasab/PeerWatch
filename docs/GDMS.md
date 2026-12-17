@@ -19,4 +19,4 @@ sudo python3 /opt/peerwatch/gdms_sync.py --probe
 sudo python3 /opt/peerwatch/gdms_sync.py --api --dry-run
 ```
 
-The inventory dry run does not upsert device rows; it can initialize SQLite schema. Remote reboot is unverified and should remain disabled. See the vendor documentation at https://doc.grandstream.dev/ for regional and version differences.
+The inventory dry run does not upsert device rows; it can initialize SQLite schema. For enrolled devices the [Grandstream task API](https://documentation.grandstream.com/knowledge-base/gdms-api-guide/) receives one signed POST to `task/add` with a single colon-separated MAC. A zero integer retCode acknowledges submission only. PeerWatch uses subsequent Asterisk polls to determine recovery. Validate the API response and device behavior on your own lab hardware before deployment. See the vendor documentation at https://doc.grandstream.dev/ for regional and version differences.

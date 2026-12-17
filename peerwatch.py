@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """
 SIP peer monitor for FreePBX with chan_sip and chan_pjsip.
-Monitoring is read-only by default. Experimental remediation is optional.
+Only enrolled targets can receive automatic recovery actions.
 See README.md for requirements and operational limits.
 """
 
@@ -47,15 +47,15 @@ DEFAULTS = {
     "send_email": False,
     "log_path": "/var/log/peerwatch.log",
 
-    # --- Phase 2: remediation ---
-    "remediate": False,
-    "remediate_dry_run": True,
-    # Remote reboot payload is unverified; keep disabled.
-    "remediate_reboot": False,
+    # Fresh installs run recovery only for explicitly enrolled devices.
+    "remediate": True,
+    "remediate_dry_run": False,
+    "remediate_reboot": True,
+    "recovery_targets": {},
     "unblock_dedupe_seconds": 300,   # one unblock per IP per window, not per peer
     "reboot_cooldown_hours": 6,
     "global_window_minutes": 10,
-    "global_max_reboots": 5,
+    "global_max_reboots": 2,
     "gdms_config": "/etc/peerwatch/gdms.json",
     "gdms_refresh_minutes": 0,      # cache refresh cadence; 0 disables
 }
@@ -289,7 +289,8 @@ def collect_pjsip():
 
     contacts = ast("pjsip show contacts")
     endpoints = ast("pjsip show endpoints")
-    if not contacts.strip() or not endpoints.strip():
+    if (not contacts.strip() or "Endpoint:" not in endpoints
+            or not ("Contact:" in contacts or re.search(r"Objects found:\s*0\b", contacts))):
         log.warning("Incomplete PJSIP snapshot; skipping PJSIP observations")
         return {}
     for line in contacts.splitlines():
@@ -316,6 +317,9 @@ def collect_pjsip():
         m = IP_RE.search(body)
         ip = m.group(1) if m else None
         up = re.search(r"\bAvail\b", body) is not None
+        if not up and not re.search(r"\bUnavail\b", body):
+            unqualified.add(aor)
+            continue
         prev = peers.get(aor)
         # An AOR can have several contacts; up if any contact is available.
         if prev:
@@ -342,6 +346,8 @@ def collect_pjsip():
         if not line.startswith("Endpoint:"):
             continue
         body = line[len("Endpoint:"):].strip()
+        if not body:
+            continue
         name = body.split()[0].split("/", 1)[0].strip()
         # Same header problem as above: ' Endpoint:  <Endpoint/CID...>'.
         if not name or name.startswith("<") or name in peers:
@@ -707,8 +713,7 @@ def open_report(con, peer, tech, status, raw_status, ip, hits,
                   f"  contact    {inv['customer_phone'] or '-'} "
                   f"{inv['customer_email'] or ''}"]
     else:
-        lines += ["", "Inventory: NO ENTRY for this peer -- add it so Phase 2 "
-                  "can reboot/notify automatically."]
+        lines += ["", "No inventory entry. GDMS reboot requires a verified mapping."]
 
     if flaps >= CFG["flap_threshold"]:
         lines += ["",
@@ -803,6 +808,14 @@ def report_first_sight(entries):
                     peer, status, ip)
 
 
+def still_down(inc):
+    current = collect_all().get(inc["peer"])
+    return bool(current and not current["up"] and current["kind"] == "extension"
+                and current["tech"] == inc["tech"]
+                and current["status"] == inc["peer_status"]
+                and current["ip"] in (None, inc["last_ip"]))
+
+
 def tick(con):
     ts = iso(now())
     maybe_refresh_inventory(con)
@@ -867,8 +880,12 @@ def tick(con):
 
         # --- peer is down ---
         if open_inc:
+            if CFG["remediate"] and open_inc["stage"] not in ("ESCALATE", "ESCALATED"):
+                con.execute("UPDATE incidents SET peer_status=?, peer_kind=?, tech=? WHERE id=?",
+                            (info["status"], info["kind"], info["tech"], open_inc["id"]))
+                open_inc = con.execute("SELECT * FROM incidents WHERE id=?", (open_inc["id"],)).fetchone()
             if CFG["remediate"]:
-                remediation.advance(con, open_inc, CFG, get_gdms(), send_mail)
+                remediation.advance(con, open_inc, CFG, get_gdms(), send_mail, still_down)
             continue
 
         if state != WATCHED:
@@ -900,12 +917,12 @@ def tick(con):
                  inc_id, peer, info["status"], resolved_ip,
                  blocklist.describe(hits))
 
-        if CFG["remediate"]:
+        if CFG["remediate"] is True and peer in CFG["recovery_targets"]:
             # No email here. The machine gets to try first; the human only
             # hears about it if every step fails.
             fresh = con.execute("SELECT * FROM incidents WHERE id=?",
                                 (inc_id,)).fetchone()
-            remediation.advance(con, fresh, CFG, get_gdms(), send_mail)
+            remediation.advance(con, fresh, CFG, get_gdms(), send_mail, still_down)
         else:
             if remediation.is_auth_failure(info["status"]):
                 tag = "AUTH"
@@ -922,6 +939,8 @@ def tick(con):
                             since, inc_id),
             )
 
+            con.execute("UPDATE incidents SET stage=? WHERE id=?",
+                        ("ESCALATED" if accepted else "ESCALATE", inc_id))
             if accepted and CFG["send_email"]:
                 con.execute("UPDATE incidents SET notified=1 WHERE id=?", (inc_id,))
 
@@ -1002,6 +1021,8 @@ def main():
     con = db_connect()
     mode = ("remediation DRY-RUN" if CFG["remediate_dry_run"] else "REMEDIATION LIVE") \
         if CFG["remediate"] else "READ-ONLY"
+    if CFG["remediate"] and not CFG["recovery_targets"]:
+        mode = "MONITORING (no enrolled devices)"
     log.info("peerwatch starting (%s, grace=%ss, interval=%ss)",
              mode, CFG["grace_seconds"], CFG["poll_interval"])
     while RUNNING:
@@ -1009,6 +1030,7 @@ def main():
         try:
             tick(con)
         except Exception:
+            con.rollback()
             log.exception("tick failed")
         sleep_for = max(1, CFG["poll_interval"] - (time.time() - started))
         for _ in range(int(sleep_for)):

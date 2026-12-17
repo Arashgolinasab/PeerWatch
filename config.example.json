@@ -17,13 +17,14 @@
   ],
   "send_email": false,
   "log_path": "/var/log/peerwatch.log",
-  "remediate": false,
-  "remediate_dry_run": true,
-  "remediate_reboot": false,
+  "remediate": true,
+  "remediate_dry_run": false,
+  "remediate_reboot": true,
   "unblock_dedupe_seconds": 300,
   "reboot_cooldown_hours": 6,
   "global_window_minutes": 10,
-  "global_max_reboots": 5,
+  "global_max_reboots": 2,
   "gdms_config": "/etc/peerwatch/gdms.json",
-  "gdms_refresh_minutes": 0
+  "gdms_refresh_minutes": 0,
+  "recovery_targets": {}
 }

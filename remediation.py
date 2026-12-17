@@ -17,17 +17,20 @@ Design intent: fix it silently, escalate only on failure.
 
 If the peer comes back at any point the incident closes and the remaining
 steps are cancelled. No email is sent for anything the machine fixed by
-itself - those land in the database and the weekly summary instead.
+itself - those land in the database.
 
 Every stage transition is appended to the incident's attempt log, so the
 escalation email reads like a handover note rather than an alert.
 """
 
 import json
+import re
+from ipaddress import IPv4Address
 import os
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+import logging
 
 import blocklist
 
@@ -85,8 +88,7 @@ STAGE_WAIT = {
 
 
 def reboot_enabled(cfg):
-    """Remote reboot is opt-in; the GDMS task payload is unverified."""
-    return bool(cfg.get("remediate_reboot", False))
+    return cfg.get("remediate_reboot") is True
 
 
 def _next_after_unblock(cfg):
@@ -119,6 +121,7 @@ def log_attempt(con, inc_id, stage, message):
     row = con.execute("SELECT attempts FROM incidents WHERE id=?",
                       (inc_id,)).fetchone()
     entries = json.loads(row["attempts"]) if row and row["attempts"] else []
+    logging.getLogger("peerwatch").info("Incident #%s [%s] %s", inc_id, stage, message)
     entries.append({"at": ts(), "stage": stage, "msg": message})
     con.execute("UPDATE incidents SET attempts=? WHERE id=?",
                 (json.dumps(entries), inc_id))
@@ -168,31 +171,41 @@ def rate_ok(con, mac, cfg):
     return True, ""
 
 
-def busy(peer):
-    """Never reboot a phone that is on a call."""
+def idle(peer):
+    """Fail closed on missing CLI, command errors or malformed channel output."""
     try:
         p = subprocess.run(["asterisk", "-rx", "core show channels concise"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True, timeout=15)
-    except Exception:
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
         return False
-    return any("/%s-" % peer in ln or "/%s@" % peer in ln
-               for ln in p.stdout.splitlines())
+    return (p.returncode == 0 and not p.stderr.strip()
+            and all("!" in line and not re.search(r"/" + re.escape(peer) + r"[-@!]", line)
+                    for line in p.stdout.splitlines() if line.strip()))
 
 
-def shared_mac_blockers(con, inc, mac):
-    """A GRP with lines 1003 and 1005 shares one MAC. Rebooting for 1003
-    would drop 1005's call. Only reboot when every peer on the MAC is down."""
-    peers = [r["peer"] for r in con.execute(
-        "SELECT peer FROM inventory WHERE mac=?", (mac,))]
-    still_up = []
-    for p in peers:
-        if p == inc["peer"]:
-            continue
-        row = con.execute("SELECT up FROM peers WHERE name=?", (p,)).fetchone()
-        if row and row["up"]:
-            still_up.append(p)
-    return still_up
+def refuse(con, inc, reason):
+    log_attempt(con, inc["id"], inc["stage"], reason)
+    set_stage(con, inc["id"], "ESCALATE")
+
+
+def eligible(con, inc, cfg):
+    peer = inc["peer"]
+    target = cfg.get("recovery_targets", {}).get(peer)
+    if (not target or inc["peer_kind"] != "extension" or not re.fullmatch(r"[0-9]{1,20}", peer)
+            or inc["peer_status"] not in ("UNREACHABLE", "UNKNOWN")
+            or (inc["peer_status"] == "UNKNOWN" and inc["tech"] != "pjsip")):
+        return False
+    try:
+        ip = IPv4Address(target["ip"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if (str(ip) != inc["last_ip"] or ip.is_unspecified or ip.is_multicast
+            or ip.is_loopback or ip.is_reserved):
+        return False
+    row = con.execute("SELECT up,last_ip,last_seen_up FROM peers WHERE name=?", (peer,)).fetchone()
+    return bool(row and not row["up"] and row["last_ip"] == str(ip)
+                and row["last_seen_up"] and 0 <= (now() - parse(row["last_seen_up"])).total_seconds() <= 3600
+                and ip_is_trustworthy(con, inc)[0])
 
 
 def ip_is_trustworthy(con, inc):
@@ -206,8 +219,8 @@ def ip_is_trustworthy(con, inc):
     if not ip:
         return False, "no IP known"
     seen = con.execute(
-        "SELECT 1 FROM ip_history WHERE peer=? AND ip=?",
-        (inc["peer"], ip)).fetchone()
+        "SELECT 1 FROM ip_history WHERE peer=? AND ip=? AND last_seen >= datetime(?, '-1 hour')",
+        (inc["peer"], ip, ts())).fetchone()
     if seen:
         return True, ""
     return False, ("IP %s was never observed registering as %s - it may be an "
@@ -228,12 +241,12 @@ def recent_unblock(con, ip, cfg):
     """
     window = int(cfg.get("unblock_dedupe_seconds", 300))
     return con.execute(
-        "SELECT peer, at FROM unblocks WHERE ip=? AND at >= datetime(?, ?) "
+        "SELECT peer, at, ok FROM unblocks WHERE ip=? AND dry_run=? AND at >= datetime(?, ?) "
         "ORDER BY at DESC LIMIT 1",
-        (ip, ts(), "-%d seconds" % window)).fetchone()
+        (ip, int(cfg.get("remediate_dry_run", True)), ts(), "-%d seconds" % max(window, 300))).fetchone()
 
 
-def do_unblock(con, inc, cfg, dry_run):
+def do_unblock(con, inc, cfg, dry_run, still_down):
     ip = inc["last_ip"]
 
     # Checked before the hit test on purpose. A sibling incident may have
@@ -242,6 +255,8 @@ def do_unblock(con, inc, cfg, dry_run):
     # is about to re-register on its own. Wait instead.
     if ip:
         prior = recent_unblock(con, ip, cfg)
+        if prior and not prior["ok"]:
+            return refuse(con, inc, "Previous unblock failed or was interrupted")
         if prior:
             log_attempt(con, inc["id"], "UNBLOCK",
                         "%s was already unblocked at %s for %s - several peers "
@@ -266,25 +281,22 @@ def do_unblock(con, inc, cfg, dry_run):
         set_stage(con, inc["id"], _next_after_unblock(cfg))
         return
 
-    trusted, why = ip_is_trustworthy(con, inc)
-    if not trusted:
-        set_unblock_result(con, inc["id"],
-                           "blocked by %s, NOT cleared (%s)"
-                           % (blocklist.describe(hits), why))
-        log_attempt(con, inc["id"], "UNBLOCK",
-                    "blocked by %s but NOT unblocking: %s"
-                    % (blocklist.describe(hits), why))
-        set_stage(con, inc["id"], _next_after_unblock(cfg))
-        return
-
-    ok, lines = blocklist.unblock(ip, hits, dry_run=dry_run)
-    # Recorded even in dry-run, unlike reboots. A dry run is meant to show you
-    # what would happen, and "one unblock, four peers waiting on it" IS what
-    # would happen - five WOULD-RUN lines for one address would misrepresent it.
-    con.execute("INSERT INTO unblocks(ip, peer, at, incident_id, ok, dry_run) "
-                "VALUES(?,?,?,?,?,?)",
-                (ip, inc["peer"], ts(), inc["id"], 1 if ok else 0,
-                 1 if dry_run else 0))
+    allowed = {("xt_recent", blocklist.XT_BLOCK_LIST), ("fail2ban", "asterisk"),
+               ("fail2ban", "asterisk-iptables")}
+    if not set(hits).issubset(allowed):
+        return refuse(con, inc, "Unapproved firewall block type or jail")
+    if not still_down(inc) or paused() or not eligible(con, inc, cfg):
+        return refuse(con, inc, "Cannot reconfirm outage before unblock")
+    # Commit a reservation before external I/O. A crash must not replay a write.
+    row = con.execute("INSERT INTO unblocks(ip,peer,at,incident_id,ok,dry_run) "
+                      "VALUES(?,?,?,?,0,?)", (ip, inc["peer"], ts(), inc["id"], int(dry_run)))
+    set_stage(con, inc["id"], "ESCALATE")
+    con.commit()
+    try:
+        ok, lines = blocklist.unblock(ip, hits, dry_run=dry_run)
+    except Exception as exc:
+        return refuse(con, inc, "Unblock error: " + type(exc).__name__)
+    con.execute("UPDATE unblocks SET ok=? WHERE id=?", (int(ok), row.lastrowid))
     con.execute("UPDATE incidents SET banned_in=? WHERE id=?",
                 (blocklist.describe(hits), inc["id"]))
     log_attempt(con, inc["id"], "UNBLOCK",
@@ -319,7 +331,7 @@ def do_unblock(con, inc, cfg, dry_run):
     set_stage(con, inc["id"], "WAIT_UNBLOCK")
 
 
-def do_reboot(con, inc, cfg, dry_run, gdms):
+def do_reboot(con, inc, cfg, dry_run, gdms, still_down):
     # Second gate. advance() already refuses these; this one means a future
     # caller cannot reach the reboot path around it.
     if blocks_remediation(inc["peer_status"]):
@@ -341,7 +353,7 @@ def do_reboot(con, inc, cfg, dry_run, gdms):
     if (inc["peer_kind"] or "") == "trunk":
         log_attempt(con, inc["id"], "REBOOT",
                     "peer is a trunk (statically configured, no Dyn flag) - "
-                    "there is no device to reboot. Unblocking still applies; "
+                    "there is no device to reboot. "
                     "rebooting never will.")
         set_stage(con, inc["id"], "ESCALATE")
         return
@@ -354,46 +366,27 @@ def do_reboot(con, inc, cfg, dry_run, gdms):
                     "no GDMS device for this peer - cannot reboot remotely")
         set_stage(con, inc["id"], "ESCALATE")
         return
-    if not inv["auto_remediate"]:
-        log_attempt(con, inc["id"], "REBOOT",
-                    "auto_remediate is off for this peer - not rebooting")
-        set_stage(con, inc["id"], "ESCALATE")
-        return
-
     mac = inv["mac"]
-
-    if inv["shared_mac"]:
-        others = shared_mac_blockers(con, inc, mac)
-        if others:
-            log_attempt(con, inc["id"], "REBOOT",
-                        "device shared with %s which is still registered - "
-                        "rebooting would drop their line" % ", ".join(others))
-            set_stage(con, inc["id"], "ESCALATE")
-            return
-
-    # Live status beats the cache here. A device with no internet cannot be
-    # rebooted remotely - that is the "customer must power cycle it" case,
-    # and finding out now saves five minutes of waiting for nothing.
-    online = None
+    target = cfg["recovery_targets"][inc["peer"]]
+    if (not reboot_enabled(cfg) or not target.get("mac") or target["mac"] != mac
+            or inv["shared_mac"] or con.execute(
+                "SELECT 1 FROM inventory WHERE mac=? AND peer<>?", (mac, inc["peer"])).fetchone()):
+        return refuse(con, inc, "No exclusive enrolled device for reboot")
     try:
-        online = gdms.is_online(mac)
+        if not gdms.org_id or gdms.is_online(mac) is not True:
+            return refuse(con, inc, "GDMS cannot confirm an online device")
+        accounts = gdms.account_status(mac)
+        if len(accounts) != 1 or str(accounts[0].get("sipUserId") or
+                                    accounts[0].get("userId")) != inc["peer"]:
+            return refuse(con, inc, "GDMS account changed or shared")
     except Exception as exc:
-        log_attempt(con, inc["id"], "REBOOT",
-                    "could not reach GDMS for a live status check (%s) - "
-                    "falling back to cached status %s"
-                    % (exc, inv["gdms_status"] or "unknown"))
-    if online is False:
-        log_attempt(con, inc["id"], "REBOOT",
-                    "GDMS reports this device OFFLINE - it has no path to the "
-                    "internet, so a remote reboot cannot reach it. The "
-                    "customer needs to power cycle it.")
-        set_stage(con, inc["id"], "ESCALATE")
-        return
-
-    if busy(inc["peer"]):
-        log_attempt(con, inc["id"], "REBOOT", "peer has an active channel - "
-                    "deferring, will retry next pass")
-        return  # stay in REBOOT, try again next tick
+        return refuse(con, inc, "GDMS verification failed: " + type(exc).__name__)
+    if blocklist.check(inc["last_ip"]):
+        return refuse(con, inc, "Address still blocked")
+    if not still_down(inc) or not eligible(con, inc, cfg):
+        return refuse(con, inc, "Cannot reconfirm outage before reboot")
+    if not idle(inc["peer"]):
+        return refuse(con, inc, "Active channel or idle status unknown")
 
     ok, why = rate_ok(con, mac, cfg)
     if not ok:
@@ -407,16 +400,21 @@ def do_reboot(con, inc, cfg, dry_run, gdms):
         set_stage(con, inc["id"], "WAIT_REBOOT")
         return
 
+    if paused():
+        return refuse(con, inc, "Recovery paused")
+    con.execute("INSERT INTO reboots(mac, peer, at, incident_id) "
+                "VALUES(?,?,?,?)", (mac, inc["peer"], ts(), inc["id"]))
+    set_stage(con, inc["id"], "ESCALATE")
+    log_attempt(con, inc["id"], "REBOOT", "Reserved one GDMS request for %s" % mac)
+    con.commit()
     try:
         gdms.reboot([mac])
-        con.execute("INSERT INTO reboots(mac, peer, at, incident_id) "
-                    "VALUES(?,?,?,?)", (mac, inc["peer"], ts(), inc["id"]))
         log_attempt(con, inc["id"], "REBOOT",
                     "GDMS reboot task sent for %s (%s)"
                     % (mac, inv["model"] or "unknown model"))
         set_stage(con, inc["id"], "WAIT_REBOOT")
     except Exception as exc:
-        log_attempt(con, inc["id"], "REBOOT", "GDMS reboot FAILED: %s" % exc)
+        log_attempt(con, inc["id"], "REBOOT", "GDMS reboot unconfirmed: %s" % type(exc).__name__)
         set_stage(con, inc["id"], "ESCALATE")
 
 
@@ -502,48 +500,8 @@ def build_escalation(con, inc, cfg=None):
     else:
         lines += ["", "  device      no inventory entry for this peer"]
 
-    banned_in = inc["banned_in"] or ""
-    if banned_in and inc["last_ip"]:
-        seen = con.execute("SELECT COUNT(*) c FROM unblocks WHERE ip=?",
-                           (inc["last_ip"],)).fetchone()["c"]
-        if "xt_recent" in banned_in:
-            # The Responsive Firewall blocks any source sending unregistered
-            # traffic for 24 hours. Unlike fail2ban it is not about
-            # authentication failures, so this says nothing about the
-            # Intrusion Detection ignore list - a stale password, a NAT
-            # timeout or a registration storm is enough.
-            lines += [
-                "",
-                "The Responsive Firewall was holding this address, not "
-                "fail2ban.",
-                "That list blocks any source sending unregistered traffic for "
-                "24h,",
-                "so a stale secret, a NAT timeout or a registration storm is "
-                "enough",
-                "to land a legitimate phone in it.",
-            ]
-        else:
-            lines += [
-                "",
-                "fail2ban was holding this address, which means it is NOT in "
-                "the",
-                "Intrusion Detection ignore list. That usually means a device "
-                "on an",
-                "address we have not seen before.",
-            ]
-        if seen > 1:
-            lines.append("")
-            lines.append("This address has now been cleared %d times - it "
-                         "keeps coming back." % seen)
-        lines += [
-            "",
-            "If this address is legitimate and stable, the durable fix is to",
-            "whitelist it rather than keep clearing it:",
-            "",
-            "    fwconsole firewall trust %s" % inc["last_ip"],
-            "",
-            "Confirm it belongs to the customer first.",
-        ]
+    if inc["banned_in"]:
+        lines += ["", "Review SIP authentication and firewall logs before changing access policy."]
 
     lines += ["", "What was tried automatically:", ""]
     for e in entries:
@@ -561,11 +519,11 @@ def build_escalation(con, inc, cfg=None):
 # Entry point, called once per incident per tick
 # --------------------------------------------------------------------------
 
-def advance(con, inc, cfg, gdms, send_mail):
+def advance(con, inc, cfg, gdms, send_mail, still_down):
     """Move one open incident forward by at most one stage."""
-    if paused():
+    if cfg.get("remediate") is not True:
         return
-    dry_run = cfg.get("remediate_dry_run", True)
+    dry_run = cfg.get("remediate_dry_run") is not False
     stage = inc["stage"] or "UNBLOCK"
     status = inc["peer_status"]
 
@@ -590,8 +548,11 @@ def advance(con, inc, cfg, gdms, send_mail):
         set_stage(con, inc["id"], "ESCALATE")
         return
 
+    if stage in ("UNBLOCK", "REBOOT"):
+        if paused() or not eligible(con, inc, cfg):
+            return refuse(con, inc, "Paused, unapproved target or stale registration")
     if stage == "UNBLOCK":
-        do_unblock(con, inc, cfg, dry_run)
+        do_unblock(con, inc, cfg, dry_run, still_down)
 
     elif stage == "WAIT_UNBLOCK":
         if stage_expired(inc):
@@ -600,7 +561,7 @@ def advance(con, inc, cfg, gdms, send_mail):
             set_stage(con, inc["id"], _next_after_unblock(cfg))
 
     elif stage == "REBOOT":
-        do_reboot(con, inc, cfg, dry_run, gdms)
+        do_reboot(con, inc, cfg, dry_run, gdms, still_down)
 
     elif stage == "WAIT_REBOOT":
         if stage_expired(inc):
@@ -638,21 +599,14 @@ def close(con, inc, cfg, send_mail):
     """Peer came back. Record which stage fixed it; stay quiet unless the
     human was already told about this incident."""
     stage = inc["stage"] or "UNBLOCK"
-    fixed_by = {
-        "WAIT_UNBLOCK": "unblocking the IP",
-        "REBOOT": "unblocking the IP",
-        "WAIT_REBOOT": "the GDMS reboot",
-        "UNBLOCK": "itself",
-    }.get(stage, "itself")
-
-    log_attempt(con, inc["id"], "RESOLVED", "peer re-registered - fixed by %s"
-                % fixed_by)
+    result = "reachable again at stage %s" % stage
+    log_attempt(con, inc["id"], "RESOLVED", result)
     con.execute("UPDATE incidents SET state='CLOSED', closed_at=?, stage=?,"
                 " resolution=? WHERE id=?",
-                (ts(), "CLOSED", "recovered: %s" % fixed_by, inc["id"]))
+                (ts(), "CLOSED", result, inc["id"]))
 
     if inc["notified"]:
         send_mail("[RESOLVED] %s is back" % inc["peer"],
                   "%s re-registered at %s UTC, after you were already "
-                  "notified.\nRecovered by: %s\n"
-                  % (inc["peer"], ts(), fixed_by))
+                  "notified.\nObservation: %s\n"
+                  % (inc["peer"], ts(), result))

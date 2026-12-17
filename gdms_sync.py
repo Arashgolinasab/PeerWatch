@@ -360,7 +360,7 @@ class GDMS:
 
         sent = dict(query)
         sent["access_token"] = common["access_token"]
-        if base_path != "device/list":
+        if base_path not in ("device/list", "task/add"):
             sent["client_id"] = common["client_id"]
         sent["timestamp"] = common["timestamp"]
         if self.SEND_CLIENT_SECRET:
@@ -476,12 +476,15 @@ class GDMS:
         return self.items_of(self.call("sip/account/list", body=body))
 
     def reboot(self, macs):
-        # Path per the official docs: /task/add, not device/task/add. The BODY
-        # fields below are still unverified - reboot stays dry-run until
-        # Stage 9 confirms them against the docs.
-        return self.call("task/add", {
+        # Grandstream GDMS API Guide, Reboot Device example.
+        if len(macs) != 1 or not norm_mac(macs[0]) or norm_mac(macs[0]) != macs[0]:
+            raise ValueError("One canonical MAC required")
+        out = self.call("task/add", {
             "taskName": "REBOOT", "taskType": 1,
             "macList": list(macs), "execType": 1})
+        if type(out.get("retCode")) is not int or out["retCode"] != 0:
+            raise RuntimeError("GDMS did not acknowledge the reboot task")
+        return out
 
 
 # --------------------------------------------------------------------------
