@@ -1,0 +1,15 @@
+# Changelog
+
+## 1.0.0-rc.1 — Public preview
+
+- Replace deployment-specific details with generic examples.
+- Default to monitoring when the remediation setting is omitted.
+- Prefer reachable PJSIP contacts when recording an address.
+- Track accepted outage alerts for recovery notifications.
+
+- Generalized SIP monitoring, incident storage, firewall diagnostics and remediation simulation.
+- Reconstructed successful GDMS GET authentication, scoped POST inventory and per-device SIP account mapping.
+- Independent interactive GDMS and Resend setup with secure credential storage.
+- Safe defaults, example configuration, operational documentation and local regression tests.
+
+The packaged version is not a byte-for-byte export of the deployed server.

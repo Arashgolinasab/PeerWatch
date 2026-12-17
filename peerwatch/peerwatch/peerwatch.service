@@ -1,0 +1,18 @@
+[Unit]
+Description=peerwatch - SIP peer monitor
+After=asterisk.service
+Wants=asterisk.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/peerwatch/peerwatch.py
+Environment=PEERWATCH_CONFIG=/etc/peerwatch/config.json
+Restart=always
+RestartSec=15
+User=root
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

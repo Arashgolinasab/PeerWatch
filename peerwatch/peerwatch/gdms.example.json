@@ -1,0 +1,8 @@
+{
+  "domain": "www.gdms.cloud",
+  "username": "YOUR_USERNAME",
+  "client_id": "YOUR_API_ID",
+  "client_secret": "YOUR_API_SECRET",
+  "password": "YOUR_ACCOUNT_PASSWORD",
+  "org_id": 12345
+}

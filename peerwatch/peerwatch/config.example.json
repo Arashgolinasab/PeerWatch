@@ -1,0 +1,29 @@
+{
+  "db_path": "/var/lib/peerwatch/peerwatch.db",
+  "poll_interval": 30,
+  "grace_seconds": 300,
+  "flap_window_hours": 24,
+  "flap_threshold": 4,
+  "fail2ban_jails": [],
+  "ignore_peers": [],
+  "smtp_host": "smtp.resend.com",
+  "smtp_port": 587,
+  "smtp_user": "resend",
+  "smtp_pass": null,
+  "smtp_starttls": true,
+  "mail_from": "peerwatch@example.com",
+  "mail_to": [
+    "noc@example.com"
+  ],
+  "send_email": false,
+  "log_path": "/var/log/peerwatch.log",
+  "remediate": false,
+  "remediate_dry_run": true,
+  "remediate_reboot": false,
+  "unblock_dedupe_seconds": 300,
+  "reboot_cooldown_hours": 6,
+  "global_window_minutes": 10,
+  "global_max_reboots": 5,
+  "gdms_config": "/etc/peerwatch/gdms.json",
+  "gdms_refresh_minutes": 0
+}
