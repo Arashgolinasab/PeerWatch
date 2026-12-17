@@ -85,7 +85,7 @@ A ban applies to a whole address, including devices sharing NAT. Enroll only sit
 
 After two minutes of observed downtime, PeerWatch checks the mapped device in GDMS. For an explicit Asterisk `UNREACHABLE` or `Unavailable` result plus GDMS offline, it sends one offline alert without unblocking or rebooting. SMTP must be configured. Recovery generates a follow-up when Asterisk sees the extension up again.
 
-Only positive GDMS online confirmation permits a reboot. Missing status or API failure triggers a separate check alert. Reboots still require enrollment, an exclusive SIP account, an idle extension and no remaining block. See [decision rules](docs/OPERATIONS.md#automatic-recovery).
+Only positive GDMS online confirmation permits a reboot. Missing status or API failure triggers a separate check alert. Reboots still require enrollment, a verified account list, idle lines across the entire device and no remaining block. See [decision rules](docs/OPERATIONS.md#automatic-recovery).
 
 ### Start and verify
 

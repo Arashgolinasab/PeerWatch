@@ -6,6 +6,7 @@ import json
 import os
 import smtplib
 import ssl
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -119,9 +120,65 @@ def recovery_setup(cfg):
     print('Recovery policy saved.')
 
 
+def enroll_all(cfg, con, live_rows, expected):
+    """Review existing PBX bindings against fresh GDMS data before saving."""
+    rows = con.execute("""
+        SELECT i.peer,i.mac,i.model,p.last_ip,p.peer_kind,p.watch_state
+        FROM inventory i LEFT JOIN peers p ON i.peer=p.name ORDER BY i.peer
+    """).fetchall()
+    if not rows or len(rows) != expected:
+        raise SystemExit(f"Expected {expected} inventory lines, found {len(rows)}. No changes.")
+    live = [(r["peer"], r["mac"]) for r in live_rows]
+    devices = {r[1] for r in rows}
+    mapping = sorted((peer, mac) for peer, mac in live if mac in devices)
+    if mapping != sorted((r[0], r[1]) for r in rows) or any(
+            peer in {r[0] for r in rows} and mac not in devices for peer, mac in live):
+        raise SystemExit("Inventory differs from live GDMS accounts. Review mappings.")
+    targets = {}
+    addresses = {}
+    for peer, mac, model, raw_ip, kind, state in rows:
+        if (kind != "extension" or state != "WATCHED" or not re.fullmatch(r"[0-9]{1,20}", peer)
+                or not mac or norm_mac(mac) != mac or not raw_ip):
+            raise SystemExit(f"Cannot verify extension {peer}. No changes.")
+        ip = IPv4Address(raw_ip)
+        if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved
+                or addresses.setdefault(mac, str(ip)) != str(ip)):
+            raise SystemExit(f"Invalid or inconsistent site IP for {peer}.")
+        if not con.execute("SELECT 1 FROM ip_history WHERE peer=? AND ip=?",
+                           (peer, str(ip))).fetchone():
+            raise SystemExit(f"No successful registration from this address for {peer}.")
+        shared = sum(r[1] == mac for r in rows) > 1
+        targets[peer] = dict(ip=str(ip), mac=mac, allow_shared=shared)
+        print(peer, model, mac, ip, "SHARED" if shared else "single")
+    if set(cfg.get("recovery_targets", {})) - set(targets):
+        raise SystemExit("Other enrolled targets exist. No changes.")
+    print(f"{len(targets)} lines on {len(devices)} devices. Verify each fixed trusted site IP and MAC.")
+    print("Live recovery can unblock a site IP and reboot an entire adapter including its other lines.")
+    if input("Type ENABLE to approve all listed bindings: ").strip() != "ENABLE":
+        raise SystemExit("Cancelled.")
+    cfg.update(recovery_targets=targets, remediate=True, remediate_dry_run=False,
+               remediate_reboot=True, grace_seconds=120, reboot_cooldown_minutes=30)
+    cfg.pop("reboot_cooldown_hours", None)
+    save(CONFIG, cfg)
+    print("Live recovery configured for", len(targets), "lines.")
+
+
+def recovery_all(cfg, expected):
+    gdms = json.loads(Path(cfg.get("gdms_config", GDMS_CONFIG)).read_text())
+    if not gdms.get("org_id"):
+        raise SystemExit("GDMS organization required.")
+    db = Path(cfg.get("db_path", "/var/lib/peerwatch/peerwatch.db"))
+    con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        enroll_all(cfg, con, rows_from_api(gdms), expected)
+    finally:
+        con.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('integration', choices=['gdms', 'smtp', 'recovery'])
+    parser.add_argument('integration', choices=['gdms', 'smtp', 'recovery', 'recovery-all'])
+    parser.add_argument('--expected', type=int)
     args = parser.parse_args()
     if os.geteuid() != 0 or not sys.stdin.isatty():
         raise SystemExit('Run with sudo in an interactive terminal.')
@@ -130,7 +187,12 @@ def main():
     os.umask(0o077)
     try:
         cfg = json.loads(CONFIG.read_text())
-        dict(gdms=gdms_setup, smtp=smtp_setup, recovery=recovery_setup)[args.integration](cfg)
+        if args.integration == "recovery-all":
+            if not args.expected or args.expected < 1:
+                raise SystemExit("Provide --expected with the inventory line count.")
+            recovery_all(cfg, args.expected)
+        else:
+            dict(gdms=gdms_setup, smtp=smtp_setup, recovery=recovery_setup)[args.integration](cfg)
     except Exception as exc:
         raise SystemExit('Setup failed: %s (status: %s)' % (type(exc).__name__, getattr(exc, 'code', getattr(exc, 'smtp_code', 'n/a')))) from None
     print('Service has not been started.')

@@ -12,6 +12,12 @@
 
 Start with read-only monitoring. Review which peers are present, exclude trunks or unqualified endpoints when appropriate, and check alerts for an intentional lab outage and recovery. Peers initially seen offline are recorded but do not open a new incident until observed online and subsequently down. This is an intentional adoption policy; investigate pre-existing outages manually. Incomplete PJSIP CLI output is skipped. Coverage of unusual Asterisk output and firewall variants needs staging validation.
 
+## Upgrade and enroll the entire inventory
+
+Run `sudo bash install.sh --upgrade-all N` from a verified release directory, replacing N with the expected number of inventory lines. This stops PeerWatch during review. Check every displayed address against your trusted fixed site IPs and verify device ownership before entering `ENABLE`. Cancel if anything differs. The upgrade preserves credentials, sets a 120 second grace period and a 30 minute device cooldown, and activates live recovery. It backs up the database, code and configuration under /root. On installation failure it restores code and configuration and restarts the service. It does not reverse external actions or roll back the database.
+
+Shared adapters require explicit approval on every line, the same site address, matching live account membership and no visible active calls on any line. One failed line can trigger a reboot of the entire adapter, briefly interrupting all lines. The cooldown applies to the physical MAC. Group approval is granted only to existing shared mappings. New accounts require another review.
+
 ## Automatic recovery
 
 Run one monitor per database. Stop the service and run `sudo python3 /opt/peerwatch/setup.py recovery` for each extension. The wizard writes root-only configuration. The legacy inventory flag does not authorize recovery. The authoritative setting is `recovery_targets`. Example using documentation-only addresses:
@@ -40,7 +46,7 @@ Once an incident alert is accepted, no repeat or automatic action occurs in that
 
 1. After the first healthy registration, wait for two minutes of observed downtime. The last known address must match the approved fixed site address and a healthy observation within one hour. Explicit authentication failures, unrecognized states and trunks do not qualify. An absent PJSIP binding may indicate several causes, including authentication problems that the CLI cannot distinguish.
 2. Clear only matching Fail2Ban jails named `asterisk` or `asterisk-iptables`, or the FreePBX `xt_recent` ATTACKER block with its REPEAT counter. Other detected blocks require manual review. Never add permanent trust. The minimum repeat interval per address is five minutes. After a successful unblock, allow three minutes for registration.
-3. If no block was detected or recovery is still pending, verify a single enrolled MAC, one matching live GDMS SIP account, continuing Asterisk downtime and no visible active channel for the extension. Require positive live GDMS online status before reboot. Missing CLI access, busy phones, unverified accounts and shared devices escalate. Calls outside this PBX and calls starting after the check cannot be ruled out.
+3. If no block was detected or recovery is still pending, verify a single enrolled MAC, an exact match between live GDMS accounts, inventory and enrolled lines, continuing Asterisk downtime and no visible active channel for the extension. Require positive live GDMS online status before reboot. Missing CLI access, busy phones, unverified accounts and unapproved shared devices escalate. Calls outside this PBX and calls starting after the check cannot be ruled out.
 4. Reserve the request before submitting a reboot. An ambiguous response consumes the cooldown to avoid duplicate tasks. Defaults allow one request per MAC per 30 minutes across distinct incidents and two globally per ten minutes. Wait five minutes for Asterisk to confirm recovery. If unresolved, escalate on the next poll. Times are approximate and depend on polling and API latency.
 5. Inspect the journal and incident attempts. Successful automatic recoveries close silently. Failed actions are recorded even without SMTP. Configure SMTP for escalation and subsequent recovery messages. Provider outages, physical disconnects and credential corrections require operator intervention.
 

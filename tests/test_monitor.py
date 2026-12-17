@@ -112,6 +112,7 @@ class RecoveryTests(unittest.TestCase):
         from unittest.mock import Mock
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.tmpdir = tmp.name
         cfg = patch.dict(monitor.CFG, db_path=str(Path(tmp.name) / 'state.db'),
                          recovery_targets={'1001': {'ip': self.ip, 'mac': self.mac}},
                          grace_seconds=0, send_email=True, gdms_refresh_minutes=0)
@@ -223,6 +224,55 @@ class RecoveryTests(unittest.TestCase):
     def test_shared_account(self):
         self.api.account_status.return_value.append({'sipUserId': '1002'})
         self.reject()
+
+    def shared_device(self):
+        self.db.execute("UPDATE inventory SET shared_mac=1")
+        self.db.execute("INSERT INTO inventory(peer,mac,shared_mac) VALUES('1002',?,1)", (self.mac,))
+        self.api.account_status.return_value.append({"sipUserId": "1002"})
+        for peer in ("1001", "1002"):
+            monitor.CFG["recovery_targets"][peer] = dict(ip=self.ip, mac=self.mac, allow_shared=True)
+
+    def test_approved_adapter(self):
+        self.shared_device()
+        self.tick()
+        self.tick()
+        self.api.reboot.assert_called_once_with([self.mac])
+
+    def test_other_line_busy(self):
+        self.shared_device()
+        self.channels.return_value.stdout = 'PJSIP/1002-00000!default!s'
+        self.reject()
+
+    def test_other_line_unapproved(self):
+        self.shared_device()
+        del monitor.CFG["recovery_targets"]["1002"]["allow_shared"]
+        self.reject()
+
+    def test_other_line_changed(self):
+        self.shared_device()
+        self.api.account_status.return_value[1]["sipUserId"] = "1003"
+        self.reject()
+
+    def test_bulk_review(self):
+        import runpy
+        wizard = runpy.run_path(str(Path(monitor.__file__).with_name("setup.py")))
+        self.shared_device()
+        self.db.execute("INSERT INTO peers(name,tech,up,since,last_ip,peer_kind,watch_state,updated_at) "
+                        "SELECT '1002',tech,up,since,last_ip,peer_kind,watch_state,updated_at FROM peers")
+        self.db.execute("INSERT INTO ip_history SELECT '1002',ip,first_seen,last_seen FROM ip_history")
+        rows = [dict(peer=x, mac=self.mac) for x in ("1001", "1002")]
+        enroll = wizard["enroll_all"]
+        with patch.dict(enroll.__globals__, CONFIG=Path(self.tmpdir) / 'bulk.json'), patch(
+                "builtins.input", return_value="ENABLE"):
+            cfg = dict(reboot_cooldown_hours=6)
+            with self.assertRaises(SystemExit):
+                enroll(cfg, self.db, rows[:1], 2)
+            with self.assertRaises(SystemExit):
+                enroll(cfg, self.db, rows, 3)
+            enroll(cfg, self.db, rows, 2)
+            self.assertEqual(cfg["reboot_cooldown_minutes"], 30)
+            self.assertFalse(cfg["remediate_dry_run"])
+            self.assertTrue(cfg["recovery_targets"]["1002"]["allow_shared"])
 
     def test_busy_phone(self):
         self.channels.return_value.stdout = 'PJSIP/1001-00000!default!s'

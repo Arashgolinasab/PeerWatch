@@ -166,7 +166,7 @@ def rate_ok(con, mac, cfg):
     return True, ""
 
 
-def idle(peer):
+def idle(peers):
     """Fail closed on missing CLI, command errors or malformed channel output."""
     try:
         p = subprocess.run(["asterisk", "-rx", "core show channels concise"],
@@ -174,7 +174,8 @@ def idle(peer):
     except (OSError, subprocess.SubprocessError):
         return False
     return (p.returncode == 0 and not p.stderr.strip()
-            and all("!" in line and not re.search(r"/" + re.escape(peer) + r"[-@!]", line)
+            and all("!" in line and not any(re.search(r"/" + re.escape(peer) + r"[-@!]", line)
+                                       for peer in peers)
                     for line in p.stdout.splitlines() if line.strip()))
 
 
@@ -362,24 +363,34 @@ def do_reboot(con, inc, cfg, dry_run, gdms, still_down):
         return
     mac = inv["mac"]
     target = cfg["recovery_targets"][inc["peer"]]
-    if (not reboot_enabled(cfg) or not target.get("mac") or target["mac"] != mac
-            or inv["shared_mac"] or con.execute(
-                "SELECT 1 FROM inventory WHERE mac=? AND peer<>?", (mac, inc["peer"])).fetchone()):
-        return refuse(con, inc, "No exclusive enrolled device for reboot")
+    if not reboot_enabled(cfg) or target.get("mac") != mac:
+        return refuse(con, inc, "No matching enrolled device for reboot")
+    members = {r["peer"] for r in con.execute(
+        "SELECT peer FROM inventory WHERE mac=?", (mac,))}
+    approved = {peer for peer, entry in cfg["recovery_targets"].items()
+                if entry.get("mac") == mac}
+    if members != approved or (inv["shared_mac"] and len(members) < 2):
+        return refuse(con, inc, "Inventory differs from enrolled device accounts")
+    if len(members) > 1 and not all(
+            cfg["recovery_targets"][peer].get("allow_shared") is True
+            and cfg["recovery_targets"][peer].get("ip") == target["ip"]
+            and re.fullmatch(r"[0-9]{1,20}", peer) for peer in members):
+        return refuse(con, inc, "Shared reboot requires approval for every line")
     try:
         if not gdms.org_id:
             return refuse(con, inc, "GDMS organization not configured")
         accounts = gdms.account_status(mac)
-        if len(accounts) != 1 or str(accounts[0].get("sipUserId") or
-                                    accounts[0].get("userId")) != inc["peer"]:
-            return refuse(con, inc, "GDMS account changed or shared")
+        live = [str(a.get("sipUserId") or a.get("userId") or "").strip()
+                for a in accounts]
+        if set(live) != members or len(live) != len(members):
+            return refuse(con, inc, "Live account list differs from approved lines")
     except Exception as exc:
         return refuse(con, inc, "GDMS verification failed: " + type(exc).__name__)
     if blocklist.check(inc["last_ip"]):
         return refuse(con, inc, "Address still blocked")
     if not still_down(inc) or not eligible(con, inc, cfg):
         return refuse(con, inc, "Cannot reconfirm outage before reboot")
-    if not idle(inc["peer"]):
+    if not idle(members):
         return refuse(con, inc, "Active channel or idle status unknown")
 
     ok, why = rate_ok(con, mac, cfg)
