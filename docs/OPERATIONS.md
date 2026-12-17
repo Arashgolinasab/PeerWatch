@@ -26,11 +26,17 @@ On upgrade, set `grace_seconds` to 120 and `reboot_cooldown_minutes` to 30 in th
 |---|---|---|
 | Reachable | Any | No offline alert. Close open incident and send recovery if notified. |
 | UNREACHABLE or explicit Unavailable | Offline | Recheck CLI, send one [OFFLINE] message, skip actions. |
-| Missing binding with no explicit unavailable state | Offline | Send [CHECK] because the CLI state is ambiguous. |
+| Active, busy, ringing, on hold or idle (Not in use) | Any | No reboot. A usable contact takes precedence over a failed contact. |
+| UNKNOWN, missing binding without explicit downtime or unrecognized state | Any | Send [CHECK] after the grace period. Never unblock or reboot. |
+| NonQual or Unmonitored | Any | Send [QUALIFY] for disabled qualification. |
+| Invalid | Any | Send [CONFIG] for an invalid endpoint. |
+| Forbidden or Rejected | Any | Authentication alert only for watched peers. |
 | Down | Unknown or failed lookup | Send [CHECK]. No reboot. |
 | Down | Online | Apply enrollment and recovery rules. Recheck GDMS before reboot. |
 
-Once an alert is accepted, no repeat or automatic action occurs in that incident. A new incident requires observed SIP recovery followed by another outage. A failed SMTP attempt is retried on subsequent down polls. An unconfigured SMTP sender cannot deliver alerts. Unmapped extensions retain ordinary SIP monitoring. An explicit unblock-only policy can operate without a GDMS mapping.
+CLI warnings are separate from outages. Each continuous warning sends one accepted email after the grace period. UNKNOWN remains silent for never-registered peers. Inconclusive readings pause pending actions and restart the grace period when explicit downtime returns.
+
+Once an incident alert is accepted, no repeat or automatic action occurs in that incident. A new incident requires observed SIP recovery followed by another outage. A failed SMTP attempt is retried on subsequent down polls. An unconfigured SMTP sender cannot deliver alerts. Unmapped extensions retain ordinary SIP monitoring. An explicit unblock-only policy can operate without a GDMS mapping.
 
 1. After the first healthy registration, wait for two minutes of observed downtime. The last known address must match the approved fixed site address and a healthy observation within one hour. Explicit authentication failures, unrecognized states and trunks do not qualify. An absent PJSIP binding may indicate several causes, including authentication problems that the CLI cannot distinguish.
 2. Clear only matching Fail2Ban jails named `asterisk` or `asterisk-iptables`, or the FreePBX `xt_recent` ATTACKER block with its REPEAT counter. Other detected blocks require manual review. Never add permanent trust. The minimum repeat interval per address is five minutes. After a successful unblock, allow three minutes for registration.

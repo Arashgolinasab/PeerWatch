@@ -18,6 +18,8 @@ For Asterisk and FreePBX, PeerWatch combines local registration and reachability
 - Send SMTP alerts, with independent interactive Resend setup.
 - Clear approved SIP bans, request a Grandstream reboot if needed, then verify recovery through Asterisk. Escalate unresolved incidents via SMTP when configured.
 
+Only explicit SIP unavailability or unreachability can trigger recovery. Ambiguous CLI readings, disabled qualification and invalid endpoints produce [diagnostic warnings](docs/OPERATIONS.md) without rebooting the phone.
+
 ## Architecture
 
 ```mermaid

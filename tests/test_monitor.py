@@ -25,7 +25,33 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.contacts(''), {})
 
     def test_unqualified_contact(self):
-        self.assertEqual(self.contacts('Contact: 1001/sip:1001@192.0.2.1 NonQual'), {})
+        self.assertEqual(self.contacts('Contact: 1001/sip:1001@192.0.2.1 NonQual')['1001']['status'], 'NONQUAL')
+
+    def test_endpoint_states(self):
+        for label in ("Not in use", "In use", "Busy", "Ringing", "On Hold", "Ring+Inuse"):
+            with self.subTest(label=label), patch.object(monitor, "ast", side_effect=[
+                    "Contact: 1001/sip:1001@192.0.2.1 12345abcdef Unavail nan",
+                    f"Endpoint: 1001/1001 {label} 0 of inf"]):
+                self.assertTrue(monitor.collect_pjsip()["1001"]["up"])
+
+    def test_endpoint_without_binding(self):
+        for label, expected in [("Unavailable", "UNAVAILABLE"), ("Unavail", "UNREACHABLE"),
+                                ("Unknown", "UNKNOWN"), ("Invalid", "INVALID"),
+                                ("Forbidden", "FORBIDDEN"), ("Rejected", "REJECTED"),
+                                ("New state", "UNPARSED")]:
+            with self.subTest(label=label), patch.object(monitor, "ast", side_effect=[
+                    "Objects found: 0", f"Endpoint: 1001/1001 {label} 0 of inf"]):
+                self.assertEqual(monitor.collect_pjsip()["1001"]["status"], expected)
+
+    def test_contact_fields_and_ambiguous_contact(self):
+        prefix = "Contact: 1001/sip:Avail@192.0.2.1:5060 a12bc34567 "
+        down = prefix + "Unavail nan"
+        self.assertEqual(self.contacts(down)["1001"]["status"], "UNREACHABLE")
+        self.assertTrue(self.contacts(prefix + "Avail 13.905")["1001"]["up"])
+        for label in ("NonQual", "Unknown", "Unexpected"):
+            for rows in ([down, prefix + label], [prefix + label, down]):
+                peer = self.contacts("\n".join(rows))["1001"]
+                self.assertTrue(monitor.remediation.blocks_remediation(peer["status"]))
 
     def test_reachable_contact_wins_in_both_orders(self):
         a = 'Contact: 1001/sip:1001@192.0.2.1 Unavail'
@@ -47,7 +73,7 @@ class MonitorTests(unittest.TestCase):
 
             def tick(up):
                 poll.return_value = {'1001': dict(up=up, tech='pjsip', ip='192.0.2.2' if up else None,
-                                                  status='OK' if up else 'UNKNOWN',
+                                                  status='OK' if up else 'UNREACHABLE',
                                                   raw_status=None, kind='extension')}
                 monitor.tick(con)
 
@@ -114,7 +140,7 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(p.stop)
         return p.start()
 
-    def tick(self, up=False, status='UNKNOWN'):
+    def tick(self, up=False, status='UNREACHABLE'):
         self.poll.return_value = {'1001': dict(up=up, tech='pjsip', ip=self.ip if up else None,
                                               status='OK' if up else status, raw_status=None,
                                               kind='extension')}
@@ -356,9 +382,51 @@ class RecoveryTests(unittest.TestCase):
 
     def test_missing_binding_is_not_explicitly_unavailable(self):
         self.api.is_online.return_value = False
-        self.tick()
+        self.tick(status='UNKNOWN')
         self.assertIn('[CHECK]', self.mail.call_args.args[0])
         self.api.reboot.assert_not_called()
+
+    def test_diagnostics_alert_once_without_actions(self):
+        for status, tag in [("UNKNOWN", "CHECK"), ("INVALID", "CONFIG"),
+                            ("NONQUAL", "QUALIFY"), ("UNPARSED", "CHECK")]:
+            self.mail.reset_mock()
+            self.tick(status=status)
+            self.tick(status=status)
+            self.mail.assert_called_once()
+            self.assertIn(f"[{tag}]", self.mail.call_args.args[0])
+        self.check.assert_not_called()
+        self.api.is_online.assert_not_called()
+        self.api.reboot.assert_not_called()
+        self.unblock.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM incidents").fetchone()[0], 0)
+
+    def test_unknown_interrupts_pending_reboot(self):
+        self.tick()
+        self.tick(status="UNKNOWN")
+        self.tick(status="UNKNOWN")
+        self.api.reboot.assert_not_called()
+        monitor.CFG["grace_seconds"] = 120
+        self.tick()
+        self.api.reboot.assert_not_called()
+
+    def test_active_call_cancels_pending_reboot(self):
+        self.tick()
+        self.poll.return_value["1001"].update(up=True, status="ACTIVE")
+        monitor.tick(self.db)
+        self.api.reboot.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT state FROM incidents").fetchone()[0], "CLOSED")
+
+    def test_warning_retries_after_grace(self):
+        monitor.CFG["grace_seconds"] = 120
+        self.tick(status="UNKNOWN")
+        self.mail.assert_not_called()
+        self.db.execute("UPDATE peers SET since='2000-01-01 00:00:00'")
+        self.mail.side_effect = [False, True]
+        for _ in range(3):
+            self.tick(status="UNKNOWN")
+        self.assertEqual(self.mail.call_count, 2)
+        self.tick()
+        self.check.assert_not_called()
 
     def test_reachable_cli_does_not_trigger_offline(self):
         self.api.is_online.return_value = False

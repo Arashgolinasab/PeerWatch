@@ -57,12 +57,8 @@ AUTH_FAILURE_STATUSES = frozenset({"FORBIDDEN", "REJECTED"})
 # hear about it from the customer. Treating it as down would act on a parse we
 # already know failed. So: raise the alarm, touch nothing.
 #
-# If Stage 3 shows UNKNOWN is ambiguous on this box, add it to this set. That
-# is the only edit required - both gates and all three mail paths read it.
-UNCLASSIFIED_STATUSES = frozenset({"UNPARSED"})
-
-# Everything barred from the unblock/reboot chain, for whatever reason.
-NO_REMEDIATION_STATUSES = AUTH_FAILURE_STATUSES | UNCLASSIFIED_STATUSES
+OUTAGE_STATUSES = frozenset({"UNREACHABLE", "UNAVAILABLE"})
+UNCLASSIFIED_STATUSES = frozenset({"UNKNOWN", "UNPARSED", "INVALID", "NONQUAL"})
 
 
 def _norm(status):
@@ -78,7 +74,7 @@ def is_unclassified(status):
 
 
 def blocks_remediation(status):
-    return _norm(status) in NO_REMEDIATION_STATUSES
+    return _norm(status) not in OUTAGE_STATUSES
 
 # stage -> how long to wait before judging the step a failure
 STAGE_WAIT = {
@@ -191,8 +187,7 @@ def eligible(con, inc, cfg):
     peer = inc["peer"]
     target = cfg.get("recovery_targets", {}).get(peer)
     if (not target or inc["peer_kind"] != "extension" or not re.fullmatch(r"[0-9]{1,20}", peer)
-            or inc["peer_status"] not in ("UNREACHABLE", "UNAVAILABLE", "UNKNOWN")
-            or (inc["peer_status"] == "UNKNOWN" and inc["tech"] != "pjsip")):
+            or inc["peer_status"] not in OUTAGE_STATUSES):
         return False
     try:
         ip = IPv4Address(target["ip"])
@@ -542,7 +537,7 @@ def retry_presence_alert(con, inc, cfg, send_mail):
 def presence_alert(con, inc, cfg, gdms, send_mail, still_down):
     """Return True when this incident must not proceed to a corrective action."""
     status = inc["peer_status"]
-    if status not in ("UNREACHABLE", "UNAVAILABLE", "UNKNOWN") or inc["peer_kind"] != "extension":
+    if status not in OUTAGE_STATUSES or inc["peer_kind"] != "extension":
         return False
     row = con.execute("SELECT mac FROM inventory WHERE peer=?", (inc["peer"],)).fetchone()
     target = cfg.get("recovery_targets", {}).get(inc["peer"], {})
@@ -559,11 +554,9 @@ def presence_alert(con, inc, cfg, gdms, send_mail, still_down):
         return False
     if not still_down(inc):
         return True  # Discard a stale observation. Reassess on the next poll.
-    offline = presence is False and status in ("UNREACHABLE", "UNAVAILABLE")
-    reason = ("Asterisk reports %s and GDMS reports offline." % status if offline else
-              "Asterisk reports %s. " % status +
-              ("GDMS reports offline but the SIP binding is missing." if presence is False else
-               "GDMS presence could not be verified."))
+    offline = presence is False
+    reason = "Asterisk reports %s. " % status + (
+        "GDMS reports offline." if offline else "GDMS presence could not be verified.")
     log_attempt(con, inc["id"], "DEVICE_OFFLINE" if offline else "STATUS_UNCONFIRMED", reason)
     set_stage(con, inc["id"], "PRESENCE_ALERT")
     fresh = con.execute("SELECT * FROM incidents WHERE id=?", (inc["id"],)).fetchone()

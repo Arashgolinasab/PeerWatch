@@ -182,7 +182,7 @@ def classify_chansip(line):
 
       UNREACHABLE   was registered, qualify now failing. Network or power.
                     A reboot is the right move.
-      UNKNOWN       never seen / no current registration. Same chain.
+      UNKNOWN       never seen / no current registration. Check only.
       FORBIDDEN     the device IS reaching us and being refused on
       REJECTED      credentials. A reboot fixes nothing, and the source IP
                     may be an attacker brute-forcing this extension rather
@@ -190,8 +190,7 @@ def classify_chansip(line):
       Lagged        qualify IS replying, just slowly. The phone is registered
                     and can take calls. Treating it as down would open a false
                     incident - which the previous `\\bOK\\b`-only test did.
-      Unmonitored   qualify disabled. No opinion is possible - the only case
-                    that returns None and drops the peer entirely.
+      Unmonitored   qualify disabled. Report a qualification warning.
       UNPARSED      a status word we do not recognise. NOT the same as
                     Unmonitored: the peer is not OK and we do not know why.
                     It alerts after the grace period but never remediates.
@@ -202,8 +201,8 @@ def classify_chansip(line):
     the Stage 3 frequency count is there to rule that out.
     """
     if re.search(r"\bUnmonitored\b", line, re.I):
-        return None, False
-    for name in ("FORBIDDEN", "REJECTED", "UNREACHABLE"):
+        return "NONQUAL", False
+    for name in ("FORBIDDEN", "REJECTED", "INVALID", "UNREACHABLE", "UNAVAILABLE"):
         if re.search(r"\b%s\b" % name, line, re.I):
             return name, False
     if re.search(r"\bLagged\b", line, re.I):
@@ -265,8 +264,6 @@ def collect_chansip():
         # silently swallow a real extension that happens to match a pattern.
         kind = "extension" if parts[2] == "D" else "trunk"
         status, up = classify_chansip(line)
-        if status is None:
-            continue        # Unmonitored: qualify is off, no opinion possible
         raw = None
         if status == "UNPARSED":
             # Keep the row verbatim (whitespace collapsed) so the alert can
@@ -290,7 +287,23 @@ def collect_pjsip():
     (fully unregistered) are still reported as down.
     """
     peers = {}
-    unqualified = set()
+    states = {"avail": "OK", "available": "OK", "unavail": "UNREACHABLE",
+              "unavailable": "UNAVAILABLE", "unreachable": "UNREACHABLE",
+              "unknown": "UNKNOWN", "nonqual": "NONQUAL", "invalid": "INVALID",
+              "forbidden": "FORBIDDEN", "rejected": "REJECTED", "lagged": "LAGGED"}
+    active = {"in use", "inuse", "busy", "ringing", "on hold", "onhold",
+              "ring+inuse", "ringinuse", "ring+in use"}
+
+    def observation(status, ip=None, raw=None):
+        return {"tech": "pjsip", "up": status in ("OK", "LAGGED", "ACTIVE"),
+                "ip": ip, "status": status, "raw_status": raw, "kind": "extension"}
+
+    def priority(info):
+        if info["up"]:
+            return 3
+        if remediation.is_auth_failure(info["status"]):
+            return 2
+        return int(remediation.blocks_remediation(info["status"]))
 
     contacts = ast("pjsip show contacts")
     endpoints = ast("pjsip show endpoints")
@@ -304,7 +317,7 @@ def collect_pjsip():
             continue
         body = line[len("Contact:"):].strip()
         aor = body.split("/", 1)[0].strip()
-        if not aor:
+        if not aor or not body:
             continue
         # Asterisk prints its column header as
         #   ' Contact:  <Aor/ContactUri...> <Hash....> <Status> <RTT(ms)..>'
@@ -313,38 +326,23 @@ def collect_pjsip():
         # could ever mark up, so it opened an incident that never closed.
         if aor.startswith("<"):
             continue
-        # Contacts with qualify disabled report NonQual: reachability is
-        # unknown, not down. Same reasoning as the Unmonitored skip in
-        # collect_chansip - we cannot judge them, so we do not.
-        if re.search(r"\bNonQual\b", body):
-            unqualified.add(aor)
+        # Ignore the URI, optional hash and trailing RTT when parsing state.
+        fields = body.split()
+        if "/" not in fields[0]:
             continue
-        m = IP_RE.search(body)
-        ip = m.group(1) if m else None
-        up = re.search(r"\bAvail\b", body) is not None
-        if not up and not re.search(r"\bUnavail\b", body):
-            unqualified.add(aor)
-            continue
+        m = IP_RE.search(fields[0])
+        tokens = fields[1:]
+        if tokens and re.fullmatch(r"(?:nan|[0-9]+(?:\.[0-9]+)?)", tokens[-1], re.I):
+            tokens.pop()
+        if len(tokens) > 1 and re.fullmatch(r"[0-9a-f]{6,}|<hash>", tokens[0], re.I):
+            tokens.pop(0)
+        label = " ".join(tokens).lower()
+        status = states.get(label, "UNPARSED")
+        info = observation(status, m.group(1) if m else None,
+                           label[:80] if status == "UNPARSED" else None)
         prev = peers.get(aor)
-        # An AOR can have several contacts; up if any contact is available.
-        if prev:
-            # Keep an available contact's address when statuses differ.
-            if up and not prev["up"]:
-                prev["ip"] = ip
-            elif up == prev["up"]:
-                prev["ip"] = prev["ip"] or ip
-            prev["up"] = prev["up"] or up
-            prev["status"] = "OK" if prev["up"] else "UNREACHABLE"
-        else:
-            peers[aor] = {"tech": "pjsip", "up": up, "ip": ip,
-                          # pjsip contacts report reachability only; an auth
-                          # refusal never produces a contact at all, so it
-                          # surfaces as UNKNOWN via the endpoints pass below.
-                          "status": "OK" if up else "UNREACHABLE",
-                          "raw_status": None, "kind": "extension"}
-
-    # An AOR with at least one qualified contact is judgeable after all.
-    unqualified -= set(peers)
+        if not prev or priority(info) > priority(prev):
+            peers[aor] = info
 
     for line in endpoints.splitlines():
         line = line.strip()
@@ -355,14 +353,26 @@ def collect_pjsip():
             continue
         name = body.split()[0].split("/", 1)[0].strip()
         # Same header problem as above: ' Endpoint:  <Endpoint/CID...>'.
-        if not name or name.startswith("<") or name in peers:
+        if not name or name.startswith("<"):
             continue
-        if name in unqualified:
-            continue    # all its contacts are unqualified; do not judge it
-        peers[name] = {"tech": "pjsip", "up": False, "ip": None,
-                       "status": ("UNAVAILABLE" if re.search(r"\sUnavailable\b", body, re.I)
-                                  else "UNKNOWN"), "raw_status": None,
-                       "kind": "extension"}
+        label = " ".join(body.split()[1:]).lower()
+        label = re.sub(r"\b\d+ of \S+.*$", "", label).strip()
+        prev = peers.get(name)
+        if label in active:
+            # Suppress recovery even when a simultaneous contact says Unavail.
+            peers[name] = observation("ACTIVE", prev["ip"] if prev and prev["up"] else None)
+        elif label in ("not in use", "notinuse", "avail", "available"):
+            if not prev or prev["status"] in remediation.OUTAGE_STATUSES:
+                peers[name] = observation("OK")
+        elif label in ("unavail", "unavailable", "unreachable"):
+            if not prev:
+                peers[name] = observation(states[label])
+        elif not label:
+            if not prev:
+                peers[name] = observation("UNKNOWN")
+        elif not prev or not prev["up"]:
+            status = states.get(label, "UNPARSED")
+            peers[name] = observation(status, raw=label[:80] if status == "UNPARSED" else None)
 
     return peers
 
@@ -527,7 +537,8 @@ CREATE TABLE IF NOT EXISTS inventory (
 # gdms_sync.ensure_schema already uses for inventory.
 LATE_COLUMNS = {
     "peers":     {"status": "TEXT", "raw_status": "TEXT",
-                  "peer_kind": "TEXT", "watch_state": "TEXT"},
+                  "peer_kind": "TEXT", "watch_state": "TEXT",
+                  "cli_notified": "INTEGER DEFAULT 0"},
     "incidents": {"peer_status": "TEXT", "raw_status": "TEXT",
                   "peer_kind": "TEXT", "unblock_result": "TEXT"},
 }
@@ -822,6 +833,18 @@ def still_down(inc):
                 and current["ip"] in (None, inc["last_ip"]))
 
 
+def cli_warning(con, peer, status, since, raw):
+    tag, detail = {
+        "NONQUAL": ("QUALIFY", "Contact qualification is disabled."),
+        "INVALID": ("CONFIG", "Check the endpoint configuration."),
+        "UNKNOWN": ("CHECK", "Asterisk could not confirm reachability."),
+    }.get(status, ("CHECK", "Unrecognized SIP state: %s" % (raw or status)))
+    if CFG["send_email"] and send_mail(
+            f"[{tag}] SIP peer {peer} - {status}",
+            f"{status} since {since} UTC. {detail} No unblock or reboot requested."):
+        con.execute("UPDATE peers SET cli_notified=1 WHERE name=?", (peer,))
+
+
 def tick(con):
     ts = iso(now())
     maybe_refresh_inventory(con)
@@ -860,6 +883,11 @@ def tick(con):
             continue
 
         changed = prev["up"] != up
+        diagnostic = remediation.is_unclassified(info["status"])
+        if prev["status"] != info["status"] and (
+                diagnostic or remediation.is_unclassified(prev["status"])):
+            changed = True
+            con.execute("UPDATE peers SET cli_notified=0 WHERE name=?", (peer,))
         since = ts if changed else prev["since"]
         state = watch_state_for(prev["watch_state"], up,
                                 ip or prev["last_ip"])
@@ -872,6 +900,14 @@ def tick(con):
              ip or prev["last_ip"], info["status"], info["raw_status"],
              info["kind"], state, ts, peer),
         )
+
+        if diagnostic:
+            # Do not open, close or advance an incident on inconclusive data.
+            if ((state == WATCHED or info["status"] != "UNKNOWN")
+                    and (changed or not prev["cli_notified"])
+                    and (now() - parse_ts(since)).total_seconds() >= CFG["grace_seconds"]):
+                cli_warning(con, peer, info["status"], since, info["raw_status"])
+            continue
 
         open_inc = con.execute(
             "SELECT * FROM incidents WHERE peer=? AND state='OPEN'", (peer,)
@@ -886,6 +922,9 @@ def tick(con):
 
         # --- peer is down ---
         if open_inc:
+            if (info["status"] in remediation.OUTAGE_STATUSES
+                    and (now() - parse_ts(since)).total_seconds() < CFG["grace_seconds"]):
+                continue
             if CFG["remediate"] and open_inc["stage"] not in ("ESCALATE", "ESCALATED"):
                 con.execute("UPDATE incidents SET peer_status=?, peer_kind=?, tech=? WHERE id=?",
                             (info["status"], info["kind"], info["tech"], open_inc["id"]))
