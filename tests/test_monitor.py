@@ -160,10 +160,10 @@ class RecoveryTests(unittest.TestCase):
 
     def test_unreachable_ignores_stale_gdms_presence(self):
         self.db.execute("UPDATE inventory SET gdms_status='offline'")
-        self.api.is_online.side_effect = TimeoutError()
+        self.api.is_online.return_value = True
         self.unreachable()
         self.tick(status='UNREACHABLE')
-        self.api.is_online.assert_not_called()
+        self.api.is_online.assert_called_with(self.mac)
         self.api.account_status.assert_called_once_with(self.mac)
         self.api.reboot.assert_called_once_with([self.mac])
         self.unblock.assert_not_called()
@@ -303,3 +303,81 @@ class RecoveryTests(unittest.TestCase):
             with patch('builtins.input', side_effect=['1001', 'REMOVE']):
                 wizard.recovery_setup(saved)
             self.assertEqual(json.loads(wizard.CONFIG.read_text())['recovery_targets'], {})
+
+    def test_offline_after_two_minutes_and_one_recovery_message(self):
+        from datetime import datetime, timezone, timedelta
+        self.assertEqual(monitor.DEFAULTS['grace_seconds'], 120)
+        monitor.CFG['grace_seconds'] = 120
+        self.api.is_online.return_value = False
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        with patch.object(monitor, 'now') as clock:
+            for seconds in (0, 119, 120, 151):
+                clock.return_value = start + timedelta(seconds=seconds)
+                self.tick(status='UNREACHABLE')
+                self.assertEqual(self.mail.call_count, int(seconds >= 120))
+        self.assertIn('[OFFLINE]', self.mail.call_args.args[0])
+        self.tick(True)
+        self.assertEqual(self.mail.call_count, 2)
+        self.assertIn('[RESOLVED]', self.mail.call_args.args[0])
+        self.unblock.assert_not_called()
+        self.api.reboot.assert_not_called()
+
+    def test_unavailable_cli_and_offline_with_block(self):
+        with patch.object(monitor, 'ast', side_effect=['Objects found: 0', 'Endpoint: 1001/1001 Unavailable 0 of inf']):
+            self.assertEqual(monitor.collect_pjsip()['1001']['status'], 'UNAVAILABLE')
+        self.api.is_online.return_value = False
+        self.check.return_value = [('fail2ban', 'asterisk')]
+        self.tick(status='UNAVAILABLE')
+        self.assertIn('[OFFLINE]', self.mail.call_args.args[0])
+        self.unblock.assert_not_called()
+        self.api.reboot.assert_not_called()
+
+    def test_offline_before_reboot_cancels_request(self):
+        self.api.is_online.side_effect = [True, False]
+        self.unreachable()
+        self.api.reboot.assert_not_called()
+        self.assertIn('[OFFLINE]', self.mail.call_args.args[0])
+
+    def test_offline_in_monitoring_mode(self):
+        monitor.CFG.update(remediate=False, recovery_targets={})
+        self.api.is_online.return_value = False
+        self.mail.side_effect = [False, True]
+        self.unreachable()
+        self.tick(status='UNREACHABLE')
+        self.assertEqual(self.mail.call_count, 2)
+        self.assertIn('[OFFLINE]', self.mail.call_args.args[0])
+        self.api.reboot.assert_not_called()
+
+    def test_gdms_error_is_not_offline(self):
+        self.api.is_online.side_effect = TimeoutError()
+        self.unreachable()
+        self.assertIn('[CHECK]', self.mail.call_args.args[0])
+        self.api.reboot.assert_not_called()
+
+    def test_missing_binding_is_not_explicitly_unavailable(self):
+        self.api.is_online.return_value = False
+        self.tick()
+        self.assertIn('[CHECK]', self.mail.call_args.args[0])
+        self.api.reboot.assert_not_called()
+
+    def test_reachable_cli_does_not_trigger_offline(self):
+        self.api.is_online.return_value = False
+        self.tick(True)
+        self.mail.assert_not_called()
+        self.api.reboot.assert_not_called()
+
+    def test_separate_incident_cooldown_boundary(self):
+        self.assertEqual(monitor.CFG['reboot_cooldown_minutes'], 30)
+        self.db.execute("INSERT INTO reboots(mac,at) VALUES(?,?)", (self.mac,'2026-01-01 10:00:00'))
+        for stamp, allowed in [('10:29:59', False), ('10:30:00', True)]:
+            with patch.object(monitor.remediation, 'ts', return_value='2026-01-01 '+stamp):
+                self.assertEqual(monitor.remediation.rate_ok(self.db,self.mac,monitor.CFG)[0], allowed)
+
+    def test_existing_hour_policy_is_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'prefs.json'
+            with patch.object(monitor, 'CONFIG_PATH', str(p)):
+                p.write_text('{"reboot_cooldown_hours":6}')
+                self.assertEqual(monitor.load_config()['reboot_cooldown_minutes'],360)
+                p.write_text('{"reboot_cooldown_hours":6,"reboot_cooldown_minutes":30}')
+                self.assertEqual(monitor.load_config()['reboot_cooldown_minutes'],30)

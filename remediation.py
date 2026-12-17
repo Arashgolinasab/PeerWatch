@@ -4,7 +4,7 @@ remediation.py - the state machine that actually fixes things.
 
 Design intent: fix it silently, escalate only on failure.
 
-    peer down 5 min
+    peer down 2 min
         |
         v
     [UNBLOCK]  is the IP blocked anywhere? clear it.
@@ -152,14 +152,13 @@ def stage_expired(inc):
 # --------------------------------------------------------------------------
 
 def rate_ok(con, mac, cfg):
-    """One reboot per device per N hours, plus a global cap so a carrier-side
-    outage cannot trigger a fleet-wide reboot storm."""
+    """Count reservations, including requests without a definitive response."""
+    minutes = cfg["reboot_cooldown_minutes"]
     per_dev = con.execute(
-        "SELECT COUNT(*) c FROM reboots WHERE mac=? AND at >= datetime(?, ?)",
-        (mac, ts(), "-%d hours" % cfg["reboot_cooldown_hours"])).fetchone()["c"]
+        "SELECT 1 FROM reboots WHERE mac=? AND at > datetime(?, ?) LIMIT 1",
+        (mac, ts(), "-%d minutes" % minutes)).fetchone()
     if per_dev:
-        return False, ("device rebooted within the last %dh"
-                       % cfg["reboot_cooldown_hours"])
+        return False, "reboot request within the last %d minutes" % minutes
 
     globally = con.execute(
         "SELECT COUNT(*) c FROM reboots WHERE at >= datetime(?, ?)",
@@ -192,7 +191,7 @@ def eligible(con, inc, cfg):
     peer = inc["peer"]
     target = cfg.get("recovery_targets", {}).get(peer)
     if (not target or inc["peer_kind"] != "extension" or not re.fullmatch(r"[0-9]{1,20}", peer)
-            or inc["peer_status"] not in ("UNREACHABLE", "UNKNOWN")
+            or inc["peer_status"] not in ("UNREACHABLE", "UNAVAILABLE", "UNKNOWN")
             or (inc["peer_status"] == "UNKNOWN" and inc["tech"] != "pjsip")):
         return False
     try:
@@ -375,10 +374,6 @@ def do_reboot(con, inc, cfg, dry_run, gdms, still_down):
     try:
         if not gdms.org_id:
             return refuse(con, inc, "GDMS organization not configured")
-        # An explicit failed qualify is stronger evidence than a missing binding.
-        # Do not let a stale GDMS presence flag veto an otherwise eligible request.
-        if _norm(inc["peer_status"]) != "UNREACHABLE" and gdms.is_online(mac) is not True:
-            return refuse(con, inc, "GDMS cannot confirm an online device")
         accounts = gdms.account_status(mac)
         if len(accounts) != 1 or str(accounts[0].get("sipUserId") or
                                     accounts[0].get("userId")) != inc["peer"]:
@@ -523,6 +518,59 @@ def build_escalation(con, inc, cfg=None):
 # Entry point, called once per incident per tick
 # --------------------------------------------------------------------------
 
+def retry_presence_alert(con, inc, cfg, send_mail):
+    """Retry the original observation, never turn an SMTP failure into a reboot."""
+    if inc["notified"]:
+        return
+    event = json.loads(inc["attempts"])[-1]
+    peer = inc["peer"]
+    offline = event["stage"] == "DEVICE_OFFLINE"
+    subject = ("[OFFLINE] Device offline - extension " if offline else
+               "[CHECK] Device status unconfirmed - extension ") + peer
+    body = ("Extension %s has been unreachable since %s UTC.\n"
+            "Checked at %s UTC. %s\nNo reboot was requested.\n"
+            % (peer, inc["down_since"], event["at"], event["msg"]))
+    body += ("Check power, PoE, cabling and site connectivity." if offline else
+             "Check the GDMS connection and device mapping.")
+    if cfg.get("send_email") and not send_mail(subject, body):
+        return
+    con.execute("UPDATE incidents SET notified=? WHERE id=?",
+                (int(bool(cfg.get("send_email"))), inc["id"]))
+    set_stage(con, inc["id"], "ESCALATED")
+
+
+def presence_alert(con, inc, cfg, gdms, send_mail, still_down):
+    """Return True when this incident must not proceed to a corrective action."""
+    status = inc["peer_status"]
+    if status not in ("UNREACHABLE", "UNAVAILABLE", "UNKNOWN") or inc["peer_kind"] != "extension":
+        return False
+    row = con.execute("SELECT mac FROM inventory WHERE peer=?", (inc["peer"],)).fetchone()
+    target = cfg.get("recovery_targets", {}).get(inc["peer"], {})
+    mac = target.get("mac") or (row and row["mac"])
+    if not mac:
+        return False  # Unmapped peers can alert or use an explicit unblock-only policy.
+    presence = None
+    try:
+        if row and mac == row["mac"] and gdms.org_id:
+            presence = gdms.is_online(mac)
+    except Exception as exc:
+        logging.getLogger("peerwatch").warning("GDMS status unavailable: %s", type(exc).__name__)
+    if presence is True:
+        return False
+    if not still_down(inc):
+        return True  # Discard a stale observation. Reassess on the next poll.
+    offline = presence is False and status in ("UNREACHABLE", "UNAVAILABLE")
+    reason = ("Asterisk reports %s and GDMS reports offline." % status if offline else
+              "Asterisk reports %s. " % status +
+              ("GDMS reports offline but the SIP binding is missing." if presence is False else
+               "GDMS presence could not be verified."))
+    log_attempt(con, inc["id"], "DEVICE_OFFLINE" if offline else "STATUS_UNCONFIRMED", reason)
+    set_stage(con, inc["id"], "PRESENCE_ALERT")
+    fresh = con.execute("SELECT * FROM incidents WHERE id=?", (inc["id"],)).fetchone()
+    retry_presence_alert(con, fresh, cfg, send_mail)
+    return True
+
+
 def advance(con, inc, cfg, gdms, send_mail, still_down):
     """Move one open incident forward by at most one stage."""
     if cfg.get("remediate") is not True:
@@ -553,6 +601,8 @@ def advance(con, inc, cfg, gdms, send_mail, still_down):
         return
 
     if stage in ("UNBLOCK", "REBOOT"):
+        if presence_alert(con, inc, cfg, gdms, send_mail, still_down):
+            return
         if paused() or not eligible(con, inc, cfg):
             return refuse(con, inc, "Paused, unapproved target or stale registration")
     if stage == "UNBLOCK":

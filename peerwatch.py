@@ -32,7 +32,7 @@ from gdms_sync import (GDMS, ensure_schema, refresh as gdms_refresh,  # noqa: E4
 DEFAULTS = {
     "db_path": "/var/lib/peerwatch/peerwatch.db",
     "poll_interval": 30,          # seconds between polls
-    "grace_seconds": 300,         # peer must be down this long before an incident opens
+    "grace_seconds": 120,         # peer must be down this long before an incident opens
     "flap_window_hours": 24,
     "flap_threshold": 4,          # >= this many incidents in the window = chronic
     "fail2ban_jails": [],         # [] = auto-discover all active jails
@@ -53,7 +53,7 @@ DEFAULTS = {
     "remediate_reboot": True,
     "recovery_targets": {},
     "unblock_dedupe_seconds": 300,   # one unblock per IP per window, not per peer
-    "reboot_cooldown_hours": 6,
+    "reboot_cooldown_minutes": 30,
     "global_window_minutes": 10,
     "global_max_reboots": 2,
     "gdms_config": "/etc/peerwatch/gdms.json",
@@ -71,7 +71,12 @@ def load_config():
     cfg = dict(DEFAULTS)
     if os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH) as fh:
-            cfg.update(json.load(fh))
+            overrides = json.load(fh)
+            if "reboot_cooldown_minutes" not in overrides and "reboot_cooldown_hours" in overrides:
+                overrides["reboot_cooldown_minutes"] = int(float(overrides["reboot_cooldown_hours"]) * 60)
+            cfg.update(overrides)
+    if type(cfg["reboot_cooldown_minutes"]) is not int or cfg["reboot_cooldown_minutes"] < 1:
+        raise ValueError("reboot_cooldown_minutes must be a positive integer")
     return cfg
 
 
@@ -355,7 +360,8 @@ def collect_pjsip():
         if name in unqualified:
             continue    # all its contacts are unqualified; do not judge it
         peers[name] = {"tech": "pjsip", "up": False, "ip": None,
-                       "status": "UNKNOWN", "raw_status": None,
+                       "status": ("UNAVAILABLE" if re.search(r"\sUnavailable\b", body, re.I)
+                                  else "UNKNOWN"), "raw_status": None,
                        "kind": "extension"}
 
     return peers
@@ -884,7 +890,9 @@ def tick(con):
                 con.execute("UPDATE incidents SET peer_status=?, peer_kind=?, tech=? WHERE id=?",
                             (info["status"], info["kind"], info["tech"], open_inc["id"]))
                 open_inc = con.execute("SELECT * FROM incidents WHERE id=?", (open_inc["id"],)).fetchone()
-            if CFG["remediate"]:
+            if open_inc["stage"] == "PRESENCE_ALERT":
+                remediation.retry_presence_alert(con, open_inc, CFG, send_mail)
+            elif CFG["remediate"]:
                 remediation.advance(con, open_inc, CFG, get_gdms(), send_mail, still_down)
             continue
 
@@ -917,12 +925,11 @@ def tick(con):
                  inc_id, peer, info["status"], resolved_ip,
                  blocklist.describe(hits))
 
+        fresh = con.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
         if CFG["remediate"] is True and peer in CFG["recovery_targets"]:
-            # No email here. The machine gets to try first; the human only
-            # hears about it if every step fails.
-            fresh = con.execute("SELECT * FROM incidents WHERE id=?",
-                                (inc_id,)).fetchone()
             remediation.advance(con, fresh, CFG, get_gdms(), send_mail, still_down)
+        elif remediation.presence_alert(con, fresh, CFG, get_gdms(), send_mail, still_down):
+            continue
         else:
             if remediation.is_auth_failure(info["status"]):
                 tag = "AUTH"

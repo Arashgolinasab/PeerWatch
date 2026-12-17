@@ -2,7 +2,8 @@
 
 ## Unreleased — Automatic recovery
 
-- Use confirmed Asterisk `UNREACHABLE` status to trigger eligible reboot requests even when GDMS presence is stale.
+- Use a two-minute incident threshold and 30-minute per-device cooldown for new installations.
+- Require live GDMS online confirmation for reboot. Separate confirmed offline alerts from uncertain status and retry failed SMTP delivery while the extension is down.
 
 - Enroll trusted site addresses and optional Grandstream MACs with the recovery wizard.
 - Check active calls, live device identity, cooldowns and firewall scope before acting.

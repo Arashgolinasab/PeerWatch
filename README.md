@@ -2,7 +2,7 @@
 
 **Release candidate · Automatic recovery for enrolled extensions · Python 3.9+**
 
-A phone goes offline. Did it recover within five minutes? Was it ever online? Is its last known IP on a local blocklist?
+A phone goes offline. Did it recover within two minutes? Was it ever online? Is its last known IP on a local blocklist?
 
 PeerWatch records the first observed state, waits through short interruptions and opens an incident only after a previously reachable peer stays down past the grace period. When the peer returns, it closes the incident and can send a recovery email.
 
@@ -29,7 +29,9 @@ flowchart LR
     P <--> D
     P --> M[SMTP alerts]
     P --> R{Enrolled extension?}
-    R -->|Yes| U[Check and clear eligible SIP blocks]
+    R -->|Yes| L{GDMS device online?}
+    L -->|Offline or unknown| M
+    L -->|Online| U[Check and clear eligible SIP blocks]
     U --> V[Recheck reachability]
     V -->|Still down and safe| T[Single GDMS reboot request]
     T --> A
@@ -79,7 +81,9 @@ Enter a numeric extension, its trusted fixed IPv4 as seen by Asterisk and the de
 
 A ban applies to a whole address, including devices sharing NAT. Enroll only site addresses you control. Test on a lab extension first. See [recovery rules and rollback](docs/OPERATIONS.md#automatic-recovery).
 
-For an enrolled extension that remains `UNREACHABLE` with no detected block, PeerWatch requests one reboot without consulting the GDMS online flag. It still checks the live account mapping, active calls and cooldowns. A missing PJSIP binding (`UNKNOWN`) still requires GDMS online confirmation. Task acceptance does not guarantee execution.
+After two minutes of observed downtime, PeerWatch checks the mapped device in GDMS. For an explicit Asterisk `UNREACHABLE` or `Unavailable` result plus GDMS offline, it sends one offline alert without unblocking or rebooting. SMTP must be configured. Recovery generates a follow-up when Asterisk sees the extension up again.
+
+Only positive GDMS online confirmation permits a reboot. Missing status or API failure triggers a separate check alert. Reboots still require enrollment, an exclusive SIP account, an idle extension and no remaining block. See [decision rules](docs/OPERATIONS.md#automatic-recovery).
 
 ### Start and verify
 
@@ -96,7 +100,8 @@ Stop monitoring with `sudo systemctl disable --now peerwatch`.
 | Setting | Default | Purpose |
 |---|---|---|
 | `poll_interval` | 30 seconds | SIP polling interval |
-| `grace_seconds` | 300 seconds | Continuous downtime before incident |
+| `grace_seconds` | 120 seconds | Observed downtime before incident |
+| `reboot_cooldown_minutes` | 30 | Minimum time between requests per MAC across separate incidents |
 | `flap_threshold` | 4 | Recurring incidents threshold |
 | `flap_window_hours` | 24 | Recurrence window |
 | `ignore_peers` | empty | Regex patterns for exclusions |

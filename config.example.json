@@ -1,7 +1,7 @@
 {
   "db_path": "/var/lib/peerwatch/peerwatch.db",
   "poll_interval": 30,
-  "grace_seconds": 300,
+  "grace_seconds": 120,
   "flap_window_hours": 24,
   "flap_threshold": 4,
   "fail2ban_jails": [],
@@ -21,7 +21,7 @@
   "remediate_dry_run": false,
   "remediate_reboot": true,
   "unblock_dedupe_seconds": 300,
-  "reboot_cooldown_hours": 6,
+  "reboot_cooldown_minutes": 30,
   "global_window_minutes": 10,
   "global_max_reboots": 2,
   "gdms_config": "/etc/peerwatch/gdms.json",

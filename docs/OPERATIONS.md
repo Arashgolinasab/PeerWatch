@@ -20,10 +20,22 @@ Run one monitor per database. Stop the service and run `sudo python3 /opt/peerwa
 {"recovery_targets":{"1001":{"ip":"192.0.2.10","mac":"02:00:00:00:00:01"}}}
 ```
 
-1. After the first healthy registration, wait for five minutes of observed downtime. The last known address must match the approved fixed site address and a healthy observation within one hour. Explicit authentication failures, unrecognized states and trunks do not qualify. An absent PJSIP binding may indicate several causes, including authentication problems that the CLI cannot distinguish.
+On upgrade, set `grace_seconds` to 120 and `reboot_cooldown_minutes` to 30 in the existing configuration. The minutes field takes precedence. If omitted, an existing `reboot_cooldown_hours` remains effective. Restart PeerWatch after saving.
+
+| Asterisk at incident time | Live GDMS result | Decision for a mapped phone |
+|---|---|---|
+| Reachable | Any | No offline alert. Close open incident and send recovery if notified. |
+| UNREACHABLE or explicit Unavailable | Offline | Recheck CLI, send one [OFFLINE] message, skip actions. |
+| Missing binding with no explicit unavailable state | Offline | Send [CHECK] because the CLI state is ambiguous. |
+| Down | Unknown or failed lookup | Send [CHECK]. No reboot. |
+| Down | Online | Apply enrollment and recovery rules. Recheck GDMS before reboot. |
+
+Once an alert is accepted, no repeat or automatic action occurs in that incident. A new incident requires observed SIP recovery followed by another outage. A failed SMTP attempt is retried on subsequent down polls. An unconfigured SMTP sender cannot deliver alerts. Unmapped extensions retain ordinary SIP monitoring. An explicit unblock-only policy can operate without a GDMS mapping.
+
+1. After the first healthy registration, wait for two minutes of observed downtime. The last known address must match the approved fixed site address and a healthy observation within one hour. Explicit authentication failures, unrecognized states and trunks do not qualify. An absent PJSIP binding may indicate several causes, including authentication problems that the CLI cannot distinguish.
 2. Clear only matching Fail2Ban jails named `asterisk` or `asterisk-iptables`, or the FreePBX `xt_recent` ATTACKER block with its REPEAT counter. Other detected blocks require manual review. Never add permanent trust. The minimum repeat interval per address is five minutes. After a successful unblock, allow three minutes for registration.
-3. If no block was detected or recovery is still pending, verify a single enrolled MAC, one matching live GDMS SIP account, continuing Asterisk downtime and no visible active channel for the extension. For `UNREACHABLE`, submit one reboot request regardless of GDMS presence. For a missing PJSIP binding (`UNKNOWN`), require positive GDMS online confirmation. Missing CLI access, busy phones, unverified accounts and shared devices escalate. Calls outside this PBX and calls starting after the check cannot be ruled out.
-4. Reserve the request before submitting a reboot. An ambiguous response consumes the cooldown to avoid duplicate tasks. Defaults allow one request per MAC per six hours and two globally per ten minutes. Wait five minutes for Asterisk to confirm recovery. If unresolved, escalate on the next poll. Times are approximate and depend on polling and API latency.
+3. If no block was detected or recovery is still pending, verify a single enrolled MAC, one matching live GDMS SIP account, continuing Asterisk downtime and no visible active channel for the extension. Require positive live GDMS online status before reboot. Missing CLI access, busy phones, unverified accounts and shared devices escalate. Calls outside this PBX and calls starting after the check cannot be ruled out.
+4. Reserve the request before submitting a reboot. An ambiguous response consumes the cooldown to avoid duplicate tasks. Defaults allow one request per MAC per 30 minutes across distinct incidents and two globally per ten minutes. Wait five minutes for Asterisk to confirm recovery. If unresolved, escalate on the next poll. Times are approximate and depend on polling and API latency.
 5. Inspect the journal and incident attempts. Successful automatic recoveries close silently. Failed actions are recorded even without SMTP. Configure SMTP for escalation and subsequent recovery messages. Provider outages, physical disconnects and credential corrections require operator intervention.
 
 For simulation set `remediate_dry_run` to true and restart the service. For monitoring only set `remediate` to false. To remove one binding, stop PeerWatch, run the recovery wizard, enter the extension and type `REMOVE` at the address prompt. Restart after changing configuration.
