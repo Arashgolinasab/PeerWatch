@@ -79,6 +79,8 @@ Enter a numeric extension, its trusted fixed IPv4 as seen by Asterisk and the de
 
 A ban applies to a whole address, including devices sharing NAT. Enroll only site addresses you control. Test on a lab extension first. See [recovery rules and rollback](docs/OPERATIONS.md#automatic-recovery).
 
+For an enrolled extension that remains `UNREACHABLE` with no detected block, PeerWatch requests one reboot without consulting the GDMS online flag. It still checks the live account mapping, active calls and cooldowns. A missing PJSIP binding (`UNKNOWN`) still requires GDMS online confirmation. Task acceptance does not guarantee execution.
+
 ### Start and verify
 
 ```bash

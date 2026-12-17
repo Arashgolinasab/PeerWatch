@@ -154,6 +154,42 @@ class RecoveryTests(unittest.TestCase):
         self.mail.assert_called_once()
         self.assertFalse(monitor.remediation.rate_ok(self.db, self.mac, monitor.CFG)[0])
 
+    def unreachable(self):
+        self.tick(status='UNREACHABLE')
+        self.tick(status='UNREACHABLE')
+
+    def test_unreachable_ignores_stale_gdms_presence(self):
+        self.db.execute("UPDATE inventory SET gdms_status='offline'")
+        self.api.is_online.side_effect = TimeoutError()
+        self.unreachable()
+        self.tick(status='UNREACHABLE')
+        self.api.is_online.assert_not_called()
+        self.api.account_status.assert_called_once_with(self.mac)
+        self.api.reboot.assert_called_once_with([self.mac])
+        self.unblock.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT stage FROM incidents').fetchone()[0], 'WAIT_REBOOT')
+
+    def test_unreachable_still_requires_live_account_match(self):
+        self.api.account_status.return_value = [{'sipUserId': '1002'}]
+        self.unreachable()
+        self.api.reboot.assert_not_called()
+
+    def test_unreachable_still_checks_for_new_block(self):
+        self.tick(status='UNREACHABLE')
+        self.check.return_value = [('fail2ban', 'asterisk')]
+        self.tick(status='UNREACHABLE')
+        self.api.reboot.assert_not_called()
+
+    def test_unreachable_still_protects_active_call(self):
+        self.channels.return_value.stdout = 'PJSIP/1001-00000!default!s'
+        self.unreachable()
+        self.api.reboot.assert_not_called()
+
+    def test_unreachable_recovers_before_reboot(self):
+        self.tick(status='UNREACHABLE')
+        self.tick(True)
+        self.api.reboot.assert_not_called()
+
     def test_unknown_gdms_status(self):
         self.api.is_online.return_value = None
         self.reject()

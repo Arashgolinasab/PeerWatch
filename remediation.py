@@ -373,7 +373,11 @@ def do_reboot(con, inc, cfg, dry_run, gdms, still_down):
                 "SELECT 1 FROM inventory WHERE mac=? AND peer<>?", (mac, inc["peer"])).fetchone()):
         return refuse(con, inc, "No exclusive enrolled device for reboot")
     try:
-        if not gdms.org_id or gdms.is_online(mac) is not True:
+        if not gdms.org_id:
+            return refuse(con, inc, "GDMS organization not configured")
+        # An explicit failed qualify is stronger evidence than a missing binding.
+        # Do not let a stale GDMS presence flag veto an otherwise eligible request.
+        if _norm(inc["peer_status"]) != "UNREACHABLE" and gdms.is_online(mac) is not True:
             return refuse(con, inc, "GDMS cannot confirm an online device")
         accounts = gdms.account_status(mac)
         if len(accounts) != 1 or str(accounts[0].get("sipUserId") or

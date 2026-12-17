@@ -2,6 +2,8 @@
 
 ## Unreleased — Automatic recovery
 
+- Use confirmed Asterisk `UNREACHABLE` status to trigger eligible reboot requests even when GDMS presence is stale.
+
 - Enroll trusted site addresses and optional Grandstream MACs with the recovery wizard.
 - Check active calls, live device identity, cooldowns and firewall scope before acting.
 - Reserve attempts durably and escalate ambiguous results. Existing installs must enroll targets.
